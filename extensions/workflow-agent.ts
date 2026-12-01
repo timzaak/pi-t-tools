@@ -1,6 +1,6 @@
 import {
   createAgentSession, DefaultResourceLoader, defineTool, getAgentDir, SessionManager, SettingsManager,
-  type ExtensionToolContext,
+  type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
@@ -63,10 +63,10 @@ export type ReviewReceipt = {
   pending: Static<typeof pendingVerification>;
 };
 
-type Role = "project-design" | "project-accept" | "web-demo-accept";
+type Role = "project-design" | "project-accept" | "web-demo-accept" | "simplify-reviewer" | "review-finder" | "review-verifier";
 
 async function runWorker<S extends TSchema>(
-  ctx: ExtensionToolContext, source: string, role: Role, instructions: string, schema: S, signal?: AbortSignal,
+  ctx: ExtensionContext, source: string, role: Role, instructions: string, schema: S, signal?: AbortSignal,
 ): Promise<Static<S>> {
   if (!ctx.model) throw new Error("Select a configured Pi model before delegating a workflow role.");
   signal?.throwIfAborted();
@@ -130,7 +130,7 @@ async function runWorker<S extends TSchema>(
 }
 
 export async function draftModule(
-  ctx: ExtensionToolContext, source: string, feature: string, module: string, handoff: string, signal?: AbortSignal,
+  ctx: ExtensionContext, source: string, feature: string, module: string, handoff: string, signal?: AbortSignal,
 ) {
   const output = `.ai/design/${feature}/${module}.md`;
   const result = await runWorker(ctx, source, "project-design", [
@@ -152,7 +152,7 @@ export async function draftModule(
 }
 
 export async function reviewPhase(
-  ctx: ExtensionToolContext, source: string, feature: string, phase: "implementation" | "web-demo",
+  ctx: ExtensionContext, source: string, feature: string, phase: "implementation" | "web-demo",
   handoff: string, upstream: ReviewReceipt | undefined, signal?: AbortSignal,
 ) {
   const role = phase === "implementation" ? "project-accept" : "web-demo-accept";
@@ -200,4 +200,34 @@ export async function reviewPhase(
       change_scope: { implementation: false, web_demo: false }, files_modified: [], files_created: [path],
     } },
   };
+}
+
+const location = { file: string, line: Type.Union([Type.Integer({ minimum: 1 }), string]), summary: string };
+const qualityOutput = {
+  "simplify-reviewer": Type.Object({
+    angle: string, findings: Type.Array(Type.Object({ ...location, cost: string, fix_hint: string })),
+  }),
+  "review-finder": Type.Object({
+    angle: string, candidates: Type.Array(Type.Object({ ...location, failure_scenario: string })),
+  }),
+  "review-verifier": Type.Object({
+    results: Type.Array(Type.Object({
+      candidate_id: string, file: string, line: location.line,
+      verdict: Type.Union([Type.Literal("CONFIRMED"), Type.Literal("PLAUSIBLE"), Type.Literal("REFUTED")]),
+      evidence: Type.Union([string, strings]),
+    })),
+    unverified: Type.Array(Type.Object({ candidate_id: string, reason: string })),
+  }),
+};
+
+export const qualityRole = Type.Union([
+  Type.Literal("simplify-reviewer"), Type.Literal("review-finder"), Type.Literal("review-verifier"),
+]);
+
+export function reviewChanges(
+  ctx: ExtensionContext, source: string, role: Static<typeof qualityRole>, handoff: string, signal?: AbortSignal,
+) {
+  return runWorker(ctx, source, role,
+    `Use the supplied diff, source paths and instructions to complete only the assigned review. Return your result through workflow_submit.\n\nHandoff:\n${handoff}`,
+    qualityOutput[role], signal);
 }

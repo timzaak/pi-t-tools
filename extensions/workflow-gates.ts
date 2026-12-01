@@ -25,7 +25,7 @@ function isStringList(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string" && item.trim());
 }
 
-async function validate(pi: ExtensionAPI, run: GateInput, script: string, args: string[], signal?: AbortSignal) {
+async function validate(pi: ExtensionAPI, run: Pick<GateInput, "cwd" | "source">, script: string, args: string[], signal?: AbortSignal) {
   const check = await pi.exec("uv", ["run", join(run.source, "scripts", script), ...args], {
     cwd: run.cwd, signal, timeout: 30_000, maxBuffer: 128_000,
   });
@@ -35,7 +35,7 @@ async function validate(pi: ExtensionAPI, run: GateInput, script: string, args: 
   return check.stdout;
 }
 
-export async function designDocuments(pi: ExtensionAPI, run: GateInput, signal?: AbortSignal): Promise<string[]> {
+export async function designDocuments(pi: ExtensionAPI, run: Pick<GateInput, "id" | "cwd" | "source">, signal?: AbortSignal): Promise<string[]> {
   const script = "check-design.py";
   const output = await validate(pi, run, script, [
     `.ai/design/${run.id}.md`, "--require-complete", "--json",

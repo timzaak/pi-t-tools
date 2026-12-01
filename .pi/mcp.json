@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "context7": {
+      "url": "https://mcp.context7.com/mcp",
+      "exposure": "codemode",
+      "description": "Look up current library documentation with resolve-library-id and query-docs."
+    },
+    "figma": {
+      "url": "https://mcp.figma.com/mcp",
+      "exposure": "codemode",
+      "description": "Read Figma design context, node metadata, screenshots, variables, and original assets."
+    },
+    "chrome-devtools": {
+      "command": "npx",
+      "args": ["--yes", "chrome-devtools-mcp@1.14.0", "--headless", "--isolated", "--no-usage-statistics"],
+      "enabled": false,
+      "exposure": "codemode",
+      "description": "Inspect pages, screenshots, console logs, and network evidence in a dedicated Chrome instance."
+    }
+  }
+}

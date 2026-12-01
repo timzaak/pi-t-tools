@@ -1,0 +1,42 @@
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { readdir } from "node:fs/promises";
+import { join } from "node:path";
+import { hasSkill, resolveSource, skillPrompt } from "./t-tools-source.ts";
+import { message, registerWorkflow } from "./workflow.ts";
+
+const skillNamePattern = /^t-[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+async function listSkills(root: string): Promise<string> {
+  const entries = await readdir(join(root, "skills"), { withFileTypes: true });
+  const names = entries.filter((entry) => entry.isDirectory() && skillNamePattern.test(entry.name)).map((entry) => entry.name);
+  const skills = await Promise.all(names.map(async (name) => (await hasSkill(root, name)) ? name : undefined));
+  return skills.filter((name) => name !== undefined).sort().join(", ") || "No t-tools skills found.";
+}
+
+export default function tTool(pi: ExtensionAPI) {
+  registerWorkflow(pi);
+  pi.registerCommand("t-tool", {
+    description: "Run a t-tools skill or list available skills",
+    async handler(args, ctx) {
+      try {
+        const root = await resolveSource(ctx.cwd);
+        const input = args.trim();
+        if (!input) {
+          ctx.ui.notify(`t-tools skills: ${await listSkills(root)}`, "info");
+          return;
+        }
+
+        const name = input.split(/\s+/, 1)[0];
+        if (!skillNamePattern.test(name) || !(await hasSkill(root, name))) {
+          ctx.ui.notify(`Unknown t-tools skill. Usage: /t-tool <skill-name> [args...]. Available: ${await listSkills(root)}`, "error");
+          return;
+        }
+
+        const skillArgs = input.slice(name.length).trimStart();
+        pi.sendUserMessage(skillPrompt(root, name, skillArgs), { deliverAs: "followUp" });
+      } catch (error) {
+        ctx.ui.notify(`t-tools: ${message(error)}`, "error");
+      }
+    },
+  });
+}

@@ -1,0 +1,26 @@
+{
+  "name": "pi-t-tools",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Run t-tools development workflows from Pi",
+  "type": "module",
+  "keywords": ["pi-package"],
+  "files": ["extensions/"],
+  "pi": {
+    "extensions": ["./extensions/t-tool.ts"]
+  },
+  "scripts": {
+    "type-check": "tsc --noEmit",
+    "test": "node --test",
+    "check": "npm run type-check && npm test"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.7.0",
+    "@types/node": "^22.19.0",
+    "typescript": "5.9.3"
+  }
+}

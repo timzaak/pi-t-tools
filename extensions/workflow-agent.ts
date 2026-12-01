@@ -6,7 +6,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Type, type Static, type TSchema } from "typebox";
-import { toPosix } from "./t-tools-source.ts";
+import { isFile, slugPattern, toPosix } from "./t-tools-source.ts";
+import type { Selection } from "./workflow-models.ts";
 import { Value } from "typebox/value";
 
 const string = Type.String({ minLength: 1 });
@@ -57,18 +58,19 @@ const reviewOutput = Type.Object({
   }),
 });
 
+export type PendingVerification = Static<typeof pendingVerification>;
+
 export type ReviewReceipt = {
   path: string;
   sha256: string;
-  pending: Static<typeof pendingVerification>;
+  pending: PendingVerification;
 };
 
-type Role = "project-design" | "project-accept" | "web-demo-accept" | "simplify-reviewer" | "review-finder" | "review-verifier";
-
 async function runWorker<S extends TSchema>(
-  ctx: ExtensionContext, source: string, role: Role, instructions: string, schema: S, signal?: AbortSignal,
+  ctx: ExtensionContext, selection: Selection, source: string, role: string, instructions: string, schema: S, signal?: AbortSignal,
 ): Promise<Static<S>> {
-  if (!ctx.model) throw new Error("Select a configured Pi model before delegating a workflow role.");
+  if (!selection.model) throw new Error("Select a configured Pi model before delegating a workflow role.");
+  if (!slugPattern.test(role)) throw new Error(`Invalid workflow role name: ${role}.`);
   signal?.throwIfAborted();
   const roleText = await readFile(join(source, "agents", `${role}.md`), "utf8");
   const agentDir = getAgentDir();
@@ -89,7 +91,7 @@ async function runWorker<S extends TSchema>(
     },
   });
   const { session } = await createAgentSession({
-    cwd: ctx.cwd, agentDir, model: ctx.model, thinkingLevel: ctx.thinkingLevel,
+    cwd: ctx.cwd, agentDir, model: selection.model, thinkingLevel: selection.thinkingLevel,
     tools: ["read", "grep", "find", "ls", submit.name], customTools: [submit], settingsManager, resourceLoader,
     sessionManager: SessionManager.inMemory(ctx.cwd),
   });
@@ -130,10 +132,12 @@ async function runWorker<S extends TSchema>(
 }
 
 export async function draftModule(
-  ctx: ExtensionContext, source: string, feature: string, module: string, handoff: string, signal?: AbortSignal,
+  ctx: ExtensionContext, selection: Selection, source: string, feature: string, module: string, handoff: string, signal?: AbortSignal,
 ) {
   const output = `.ai/design/${feature}/${module}.md`;
-  const result = await runWorker(ctx, source, "project-design", [
+  const moduleRole = `${module}-design`;
+  const role = await isFile(join(source, "agents", `${moduleRole}.md`)) ? moduleRole : "project-design";
+  const result = await runWorker(ctx, selection, source, role, [
     `Design only module ${JSON.stringify(module)}. Its output path is ${JSON.stringify(output)}.`,
     "Return task_completion and design_result per the design contract. On success return the full Markdown as document for the main session to validate and write.",
     `Handoff:\n${handoff}`,
@@ -152,14 +156,13 @@ export async function draftModule(
 }
 
 export async function reviewPhase(
-  ctx: ExtensionContext, source: string, feature: string, phase: "implementation" | "web-demo",
-  handoff: string, upstream: ReviewReceipt | undefined, signal?: AbortSignal,
+  ctx: ExtensionContext, selection: Selection, source: string, feature: string, phase: string, role: string,
+  handoff: string, upstreamPending: PendingVerification, changeScope: Record<string, false>, signal?: AbortSignal,
 ) {
-  const role = phase === "implementation" ? "project-accept" : "web-demo-accept";
-  const result = await runWorker(ctx, source, role, [
+  const result = await runWorker(ctx, selection, source, role, [
     `Review ${JSON.stringify(feature)} phase ${phase} under the acceptance and verification-evidence contracts. Independently check the raw logs, coverage, and applicability. Reuse valid dev/test run evidence when the contract permits. Require a new execution only for missing or invalid evidence, or a requirement for an independent rerun. Mark a missing required check unverified and explain what the caller needs to run.`,
     "Return task_completion per the acceptance contract plus a Markdown string report. Omit report_path; the extension will save the report unchanged.",
-    ...(upstream?.pending.length ? [`Upstream scenarios to close: ${JSON.stringify(upstream.pending)}.`] : []),
+    ...(upstreamPending.length ? [`Upstream scenarios to close: ${JSON.stringify(upstreamPending)}.`] : []),
     `Handoff:\n${handoff}`,
   ].join("\n\n"), reviewOutput, signal);
   if (!result.report.trim()) {
@@ -188,7 +191,7 @@ export async function reviewPhase(
     throw new Error("Workflow reports must stay in .ai/quality.");
   }
   const timestamp = new Date().toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "-");
-  const path = `.ai/quality/${role}-${feature}-${timestamp}-${randomUUID().slice(0, 8)}.md`;
+  const path = `.ai/quality/${role}-${feature}-${phase}-${timestamp}-${randomUUID().slice(0, 8)}.md`;
   await writeFile(join(root, path), result.report, { encoding: "utf8", flag: "wx", signal });
   const receipt: ReviewReceipt | undefined = rejected ? undefined : {
     path, sha256: createHash("sha256").update(result.report).digest("hex"), pending: completion.pending_verification,
@@ -197,7 +200,7 @@ export async function reviewPhase(
     receipt,
     output: { task_completion: {
       ...completion, report_path: path,
-      change_scope: { implementation: false, web_demo: false }, files_modified: [], files_created: [path],
+      change_scope: changeScope, files_modified: [], files_created: [path],
     } },
   };
 }
@@ -224,10 +227,12 @@ export const qualityRole = Type.Union([
   Type.Literal("simplify-reviewer"), Type.Literal("review-finder"), Type.Literal("review-verifier"),
 ]);
 
+export const qualityRoles = Object.keys(qualityOutput);
+
 export function reviewChanges(
-  ctx: ExtensionContext, source: string, role: Static<typeof qualityRole>, handoff: string, signal?: AbortSignal,
+  ctx: ExtensionContext, selection: Selection, source: string, role: Static<typeof qualityRole>, handoff: string, signal?: AbortSignal,
 ) {
-  return runWorker(ctx, source, role,
+  return runWorker(ctx, selection, source, role,
     `Use the supplied diff, source paths and instructions to complete only the assigned review. Return your result through workflow_submit.\n\nHandoff:\n${handoff}`,
     qualityOutput[role], signal);
 }

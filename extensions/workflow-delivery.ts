@@ -1,7 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { parseJson } from "./t-tools-source.ts";
+import { parseJson, section } from "./t-tools-source.ts";
 
 type Project = { cwd: string; source: string };
 
@@ -42,8 +42,9 @@ export async function checkQualityReport(
   const content = await readFile(path, { encoding: "utf8", signal });
   if (!/^## (?:结论|Conclusion)\s*$/im.test(content)) throw new Error(`The ${stage} report has no conclusion.`);
   if (stage === "review") {
-    const fixes = /^## Fixes\s*\r?\n([\s\S]*?)(?=^## |(?![\s\S]))/im.exec(content)?.[1];
-    if (fixes === undefined || /\|\s*`?(?:pending|blocked)`?\s*\|/i.test(fixes)) {
+    const fixes = section(content, "Fixes");
+    // An empty Fixes section is the contract's "nothing to fix" output; only a missing heading fails.
+    if (!/^##\s+Fixes\s*$/im.test(content) || /\|\s*`?(?:pending|blocked)`?\s*\|/i.test(fixes)) {
       throw new Error("Correctness review still has unresolved fixes or is missing the Fixes section.");
     }
   }

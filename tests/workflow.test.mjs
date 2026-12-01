@@ -7,10 +7,41 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { nextStage } from "../extensions/workflow-gates.ts";
+import { checkQualityReport } from "../extensions/workflow-delivery.ts";
+import { checkDeliveryPhase, loadPhaseCatalog, validateActivePhases } from "../extensions/workflow-gates.ts";
+import { readModelConfig, resolveReference, selectModel, validateModelConfig } from "../extensions/workflow-models.ts";
 import { openPiClient, packageRoot } from "./pi-rpc.mjs";
 
 const checkpoint = 'return await tools.workflow_checkpoint({outcome:"completed"});';
+
+const generalProtocol = [
+  "# Task Phase Execution Contract",
+  "## Phases",
+  "`supported_phases` 为 `implementation`, `web-demo`。",
+  "## Role Mapping",
+  "| phase | dev | test（按需） | accept |",
+  "| --- | --- | --- | --- |",
+  "| implementation | project-dev | project-test | project-accept |",
+  "| web-demo | web-demo-dev | 不适用 | web-demo-accept |",
+].join("\n");
+
+const multiStackProtocol = [
+  "# Task Phase Execution Contract",
+  "## Phases",
+  "`supported_phases` 为 `backend`, `frontend`, `extension`, `miniapp`, `flutter`, `shopify-app`, `shopify-extension`, `web-demo`, `extension-demo`, `flutter-demo`。其中 Demo 阶段为 `web-demo`, `extension-demo`, `flutter-demo`，其余为实现阶段。",
+  "## Role Mapping",
+  "| phase | dev | test（按需） | accept |",
+  "| --- | --- | --- | --- |",
+  "| backend | backend-dev | backend-test | backend-accept |",
+  "| frontend | frontend-dev | frontend-test | frontend-accept |",
+  "| extension | extension-dev | extension-test | extension-accept |",
+  "| miniapp | miniapp-dev | miniapp-test | miniapp-accept |",
+  "| flutter | flutter-dev | flutter-test | flutter-accept |",
+  "| shopify-app / shopify-extension | shopify-dev | shopify-test | shopify-accept |",
+  "| web-demo | web-demo-dev | 不适用 | web-demo-accept |",
+  "| extension-demo | extension-demo-dev | 不适用 | extension-demo-accept |",
+  "| flutter-demo | flutter-demo-dev | 不适用 | flutter-demo-accept |",
+].join("\n");
 
 function codeWrite(path, content) {
   return `await tools.write(${JSON.stringify({ path, content })});`;
@@ -26,8 +57,8 @@ function toolCall(request, name, input) {
   return { tool_calls: [{ index: 0, id, type: "function", function: { name, arguments: JSON.stringify(input) } }] };
 }
 
-function sendModelResponse(res, delta) {
-  const metadata = { id: "fixture", object: "chat.completion.chunk", model: "workflow-test" };
+function sendModelResponse(res, delta, model = "workflow-test") {
+  const metadata = { id: "fixture", object: "chat.completion.chunk", model };
   res.writeHead(200, { "Content-Type": "text/event-stream" });
   for (const [change, finish] of [[{ role: "assistant", ...delta }, null], [{}, delta.tool_calls ? "tool_calls" : "stop"]]) {
     res.write(`data: ${JSON.stringify({ ...metadata, choices: [{ index: 0, delta: change, finish_reason: finish }] })}\n\n`);
@@ -47,7 +78,29 @@ function git(cwd, ...args) {
   return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 }
 
-async function fixture(t, model) {
+function recordUsed(used, key, value) {
+  if (key in used) assert.equal(used[key], value, `${key} switched models mid-run`);
+  else used[key] = value;
+}
+
+function stageTurn(request, id) {
+  const messages = request.messages;
+  const start = messages.map(textOf).findLastIndex((text) =>
+    text.includes(`Workflow ${id}, stage `) || text.includes("# Agent Role:"));
+  return {
+    prompt: textOf(messages[start]),
+    results: messages.slice(start + 1).filter((item) => item.role === "tool").map(textOf),
+  };
+}
+
+function qualitySubmit(request, role, prompt) {
+  const angle = prompt.split("Handoff:\n").at(-1);
+  const answer = role === "simplify-reviewer" ? { angle, findings: [] }
+    : role === "review-finder" ? { angle, candidates: [] } : { results: [], unverified: [] };
+  return toolCall(request, "workflow_submit", answer);
+}
+
+async function fixture(t, model, extraFiles = {}, options = {}) {
   const temp = await mkdtemp(join(tmpdir(), "pi-workflow-"));
   const project = join(temp, "project");
   const source = join(temp, "t-tools source");
@@ -59,7 +112,8 @@ async function fixture(t, model) {
     try {
       let body = "";
       for await (const chunk of req) body += chunk;
-      sendModelResponse(res, model(JSON.parse(body)));
+      const request = JSON.parse(body);
+      sendModelResponse(res, model(request), request.model);
     } catch (error) {
       modelFailures.push(error);
       res.writeHead(400).end(String(error));
@@ -92,11 +146,12 @@ async function fixture(t, model) {
       '  console.log(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }));',
       '}',
     ].join("\n"),
-    "project/.agents/t-tools-source.json": JSON.stringify({ root: source }),
+    "project/.agents/t-tools-source.json": JSON.stringify({ root: source, ...options.source }),
     "project/.gitignore": ".ai/\n.pi/\n.agents/\n",
     "project/app.txt": "initial\n",
     "t-tools source/.claude-plugin/plugin.json": '{"name":"t-tools"}',
     "t-tools source/README.md": "# t-tools smoke fixture",
+    "t-tools source/protocols/task-phase-execution.md": generalProtocol,
     "t-tools source/agents/project-accept.md": "# Review implementation evidence",
     "t-tools source/agents/web-demo-accept.md": "# Review demo evidence",
     "t-tools source/agents/project-design.md": "# Design only the selected module",
@@ -110,7 +165,10 @@ async function fixture(t, model) {
       "def git(*args):",
       "    return subprocess.check_output(['git', *args], text=True).strip()",
       "def worktree_fingerprint():",
-      "    return hashlib.sha256(Path('app.txt').read_bytes()).hexdigest()",
+      "    h = hashlib.sha256()",
+      "    for name in sorted(p.relative_to(REPO_ROOT).as_posix() for p in REPO_ROOT.rglob('*') if p.is_file() and not any(part in {'.git', '.ai', '.pi', '.agents'} for part in p.relative_to(REPO_ROOT).parts)):",
+      "        h.update(name.encode()); h.update(b'\\0'); h.update((REPO_ROOT / name).read_bytes()); h.update(b'\\0')",
+      "    return h.hexdigest()",
       "if __name__ == '__main__':",
       "    parser = argparse.ArgumentParser()",
       "    parser.add_argument('--ci-session', required=True)",
@@ -121,13 +179,14 @@ async function fixture(t, model) {
       "    if record_path.is_file():",
       "        record = json.loads(record_path.read_text())",
       "    else:",
-      "        assert Path('app.txt').read_text() == 'simplified change'",
-      "        git('add', 'app.txt')",
+      "        git('add', '-A')",
       "        base = git('rev-parse', 'HEAD')",
-      "        git('commit', '-m', args.message)",
+      "        if git('status', '--porcelain'):",
+      "            git('commit', '-m', args.message)",
       "        record = dict(status='pending', base_head=base, commit=git('rev-parse', 'HEAD'), fingerprint=worktree_fingerprint())",
       "        record_path.write_text(json.dumps(record))",
-      "        raise SystemExit('fixture push interrupted after commit')",
+      "        if 'interrupt-once' in args.message:",
+      "            raise SystemExit('fixture push interrupted after commit')",
       "    git('push', 'origin', f'{record[\"commit\"]}:refs/heads/main')",
       "    assert git('ls-remote', 'origin', 'refs/heads/main').split()[0] == record['commit']",
       "    record['status'] = 'completed'",
@@ -144,9 +203,10 @@ async function fixture(t, model) {
     "agent/models.json": JSON.stringify({
       providers: { fixture: {
         baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions",
-        apiKey: "fixture", models: [{ id: "workflow-test" }],
+        apiKey: "fixture", models: (options.modelIds ?? ["workflow-test"]).map((id) => ({ id })),
       } },
     }),
+    ...extraFiles,
   };
   for (const skill of ["t-decision", "t-tech-research", "t-prd", "t-design", "t-super-run", "t-simplify", "t-review", "t-push"]) {
     files[`t-tools source/skills/${skill}/SKILL.md`] = `# Fixture for ${skill}`;
@@ -166,8 +226,8 @@ async function fixture(t, model) {
   git(project, "push", "-u", "origin", "main");
   return {
     project,
-    open() {
-      const child = openPi(project, agent, "workflow-test");
+    open(sessionId = "workflow-test") {
+      const child = openPi(project, agent, sessionId);
       children.push(child);
       return child;
     },
@@ -177,33 +237,34 @@ async function fixture(t, model) {
 const isUI = (method) => (event) => event.type === "extension_ui_request" && event.method === method;
 const notice = (text) => (event) => isUI("notify")(event) && event.message.includes(text);
 
-test("real Pi isolates stages and resumes questions, acceptance, and an interrupted push before Demo", { timeout: 90_000 }, async (t) => {
+test("real Pi isolates stages, resumes questions and interrupted push, and runs simplify+push for Demo", { timeout: 90_000 }, async (t) => {
   const stages = [];
   const answers = [];
   let reviewCount = 0;
   let designRuns = 0;
   let implementationRuns = 0;
   let moduleRuns = 0;
+  let simplifyRuns = 0;
   let correctnessRuns = 0;
+  let pushBatches = 0;
   const qualityRoles = [];
+  const stageModels = {};
+  const roleModels = {};
   let implementationReport;
   const id = "smoke";
   const project = await fixture(t, (request) => {
+    const { prompt, results } = stageTurn(request, id);
     const messages = request.messages;
-    const start = messages.map(textOf).findLastIndex((text) => text.includes(`Workflow ${id}, stage `) || text.includes("# Agent Role:"));
-    const prompt = textOf(messages[start]);
-    const results = messages.slice(start + 1).filter((item) => item.role === "tool").map(textOf);
     assert.equal(messages.filter((item) => item.role === "user").length, 1, "only the active session's prompt reaches the model");
     const qualityRole = /^# Agent Role: (simplify-reviewer|review-finder|review-verifier)/.exec(prompt)?.[1];
     if (qualityRole) {
       qualityRoles.push(qualityRole);
-      const angle = prompt.split("Handoff:\n").at(-1);
-      const answer = qualityRole === "simplify-reviewer" ? { angle, findings: [] }
-        : qualityRole === "review-finder" ? { angle, candidates: [] } : { results: [], unverified: [] };
-      return toolCall(request, "workflow_submit", answer);
+      recordUsed(roleModels, qualityRole, request.model);
+      return qualitySubmit(request, qualityRole, prompt);
     }
     if (prompt.includes("# Agent Role: project-design")) {
       moduleRuns += 1;
+      recordUsed(roleModels, "design", request.model);
       assert.deepEqual(request.tools.map((tool) => tool.function.name).sort(), ["find", "grep", "ls", "read", "workflow_submit"]);
       return toolCall(request, "workflow_submit", {
         document: "Isolated module draft",
@@ -218,6 +279,7 @@ test("real Pi isolates stages and resumes questions, acceptance, and an interrup
     if (prompt.includes("# Agent Role:")) {
       assert.deepEqual(request.tools.map((tool) => tool.function.name).sort(), ["find", "grep", "ls", "read", "workflow_submit"]);
       assert.ok(!messages.some((item) => textOf(item).includes("Latest user decision")));
+      recordUsed(roleModels, "accept", request.model);
       if (!results.length) return toolCall(request, "read", { path: ".ai/check.log" });
       assert.match(results.at(-1), /raw verification evidence/);
       const rejected = ++reviewCount === 1;
@@ -234,6 +296,7 @@ test("real Pi isolates stages and resumes questions, acceptance, and an interrup
     }
     const stage = /stage ([a-z-]+)\./.exec(prompt)?.[1];
     assert.ok(stage, prompt);
+    recordUsed(stageModels, stage, request.model);
     if (!results.length) stages.push(stage);
     assert.deepEqual(request.tools.map((tool) => tool.function.name), ["codemode"]);
     const last = results.at(-1) ?? "";
@@ -271,7 +334,8 @@ test("real Pi isolates stages and resumes questions, acceptance, and an interrup
         } else {
           assert.match(last, /Isolated module draft/);
           script = codeWrite(".ai/design/smoke/module.md", "Isolated module draft") +
-            codeWrite(".ai/design/smoke.md", "Design complete") + checkpoint;
+            codeWrite(".ai/design/smoke.md", "Design complete") +
+            'return await tools.workflow_checkpoint({outcome:"completed", phases:["implementation","web-demo"]});';
         }
         break;
       case "implementation":
@@ -279,7 +343,8 @@ test("real Pi isolates stages and resumes questions, acceptance, and an interrup
       case "web-demo": {
         if (!results.length) {
           if (stage === "implementation") implementationRuns += 1;
-          script = (stage === "implementation" ? codeWrite("app.txt", "initial implementation") : "") +
+          script = (stage === "implementation" ? codeWrite("app.txt", "initial implementation")
+            : stage === "web-demo" ? codeWrite("demo.spec.ts", "demo test") : "") +
             codeWrite(".ai/check.log", "raw verification evidence") +
             'return await tools.workflow_agent({kind:"accept",handoff:"Check .ai/check.log and the design."});';
           break;
@@ -303,13 +368,15 @@ test("real Pi isolates stages and resumes questions, acceptance, and an interrup
       }
       case "simplify": {
         if (!results.length) {
+          simplifyRuns += 1;
           const tasks = ["Reuse", "Simplification", "Efficiency", "Altitude"].map((handoff) => ({ role: "simplify-reviewer", handoff }));
           script = `return await tools.workflow_review_agents(${JSON.stringify({ tasks })});`;
           break;
         }
         assert.match(last, /Altitude/);
-        const report = ".ai/quality/simplify-20261201-000000.md";
-        script = codeWrite("app.txt", "simplified change") + codeWrite(report, "## 结论\nSimplified the implementation") +
+        const report = `.ai/quality/simplify-20261201-00000${simplifyRuns}.md`;
+        const edit = simplifyRuns === 1 ? codeWrite("app.txt", "simplified change") : "";
+        script = edit + codeWrite(report, "## 结论\nSimplified changes") +
           `return await tools.workflow_checkpoint({outcome:"completed", report:${JSON.stringify(report)}});`;
         break;
       }
@@ -334,8 +401,11 @@ test("real Pi isolates stages and resumes questions, acceptance, and an interrup
       }
       case "push":
         assert.match(prompt, /Use this argument string: ""/);
-        if (!results.length) script = 'return await tools.workflow_push({message:"feat: implement fixture change"});';
-        else if (last.includes("fixture push interrupted")) {
+        if (!results.length) {
+          pushBatches += 1;
+          const msg = pushBatches <= 2 ? "feat: implement fixture change (interrupt-once)" : "test: add web demo";
+          script = `return await tools.workflow_push({message:${JSON.stringify(msg)}});`;
+        } else if (last.includes("fixture push interrupted")) {
           script = 'return await tools.workflow_checkpoint({outcome:"blocked",reason:"fixture push interrupted after commit"});';
         } else {
           assert.match(last, /confirmed remote commit/);
@@ -346,6 +416,13 @@ test("real Pi isolates stages and resumes questions, acceptance, and an interrup
         throw new Error(`Unexpected stage: ${stage}`);
     }
     return toolCall(request, "codemode", { code: script });
+  }, {}, {
+    modelIds: ["workflow-test", "workflow-strong"],
+    source: { models: {
+      default: "fixture/workflow-strong",
+      stages: { decision: "fixture/workflow-test", design: "fixture/workflow-strong:low" },
+      roles: { "simplify-reviewer": "fixture/workflow-test" },
+    } },
   });
 
   let client = project.open();
@@ -382,18 +459,227 @@ test("real Pi isolates stages and resumes questions, acceptance, and an interrup
   await client.next(notice("passed local acceptance"));
 
   assert.deepEqual(answers, ["custom scope", "Internal"]);
-  assert.deepEqual(stages, ["decision", "decision", "prd", "design", "design", "implementation", "implementation", "simplify", "review", "review", "revalidate", "push", "push", "web-demo"]);
+  assert.deepEqual(stageModels, {
+    decision: "workflow-test", prd: "workflow-strong", design: "workflow-strong", implementation: "workflow-strong",
+    simplify: "workflow-strong", review: "workflow-strong", revalidate: "workflow-strong", push: "workflow-strong",
+    "web-demo": "workflow-strong",
+  });
+  assert.deepEqual(roleModels, {
+    design: "workflow-strong", accept: "workflow-strong", "simplify-reviewer": "workflow-test",
+    "review-finder": "workflow-strong", "review-verifier": "workflow-strong",
+  });
+  assert.deepEqual(stages, [
+    "decision", "decision", "prd", "design", "design",
+    "implementation", "implementation", "simplify", "review", "review", "revalidate", "push", "push",
+    "web-demo", "simplify", "push",
+  ]);
   assert.equal(reviewCount, 4);
   assert.equal(moduleRuns, 1);
   assert.equal(implementationRuns, 2);
-  assert.equal(qualityRoles.filter((role) => role === "simplify-reviewer").length, 4);
+  assert.equal(qualityRoles.filter((role) => role === "simplify-reviewer").length, 8);
   assert.equal(qualityRoles.filter((role) => role === "review-finder").length, 6);
   assert.equal(qualityRoles.filter((role) => role === "review-verifier").length, 2);
-  assert.equal(git(project.project, "rev-list", "--count", "HEAD"), "2");
+  assert.equal(git(project.project, "rev-list", "--count", "HEAD"), "3");
   assert.equal(git(project.project, "rev-parse", "HEAD"), git(project.project, "ls-remote", "origin", "refs/heads/main").split(/\s+/)[0]);
   const final = JSON.parse(await readFile(join(project.project, ".ai/super-run/smoke/.state.json"), "utf8"));
   const report = final.phases["web-demo"].tasks.accept.evidence[0];
   assert.equal(await readFile(join(project.project, report), "utf8"), "# Accepted fixture report");
+});
+
+test("real Pi supports dynamic multi-implementation phases and flutter-demo (simplify without review, then revalidate and push)", { timeout: 90_000 }, async (t) => {
+  const stages = [];
+  const acceptRoles = [];
+  const designRoles = [];
+  const revalidatePhases = [];
+  let designAttempts = 0;
+  let simplifyRuns = 0;
+  let flutterDemoSawUpstream = false;
+  const reports = {};
+  const id = "flutter-app";
+  const activePhases = ["backend", "flutter", "flutter-demo"];
+  const project = await fixture(t, (request) => {
+    assert.equal(request.model, "workflow-test", "stages inherit the session model without a models config");
+    const { prompt, results } = stageTurn(request, id);
+
+    const qualityRole = /^# Agent Role: (simplify-reviewer|review-finder|review-verifier)/.exec(prompt)?.[1];
+    if (qualityRole) return qualitySubmit(request, qualityRole, prompt);
+    const designRole = /^# Agent Role: ([a-z-]+-design)/.exec(prompt)?.[1];
+    if (designRole) {
+      designRoles.push(designRole);
+      return toolCall(request, "workflow_submit", {
+        document: "# Flutter module design",
+        task_completion: { status: "success", summary: "Designed flutter module" },
+        design_result: {
+          doc_path: `.ai/design/${id}/flutter.md`, decisions_applied: [], needs_user_answer: [],
+          contract_summary: [], contract_dependencies: [],
+          self_check: { template_complete: true, paths_verified: true, unresolved_placeholders: 0 },
+        },
+      });
+    }
+    const acceptRole = /^# Agent Role: ([a-z-]+-accept)/.exec(prompt)?.[1];
+    if (acceptRole) {
+      acceptRoles.push(acceptRole);
+      if (acceptRole === "flutter-demo-accept" && prompt.includes("Verify Patrol login flow")) {
+        flutterDemoSawUpstream = true;
+      }
+      const pending = acceptRole === "flutter-accept"
+        ? [{ scenario: "Verify Patrol login flow", owner: "flutter-demo-accept", location: "patrol_test/login_test.dart" }]
+        : [];
+      return toolCall(request, "workflow_submit", {
+        report: `# Accepted by ${acceptRole}`,
+        task_completion: {
+          summary: `Accepted by ${acceptRole}`, status: "success", acceptance_result: "ACCEPTED",
+          gates: [{ name: "Checks", result: "passed", evidence: [".ai/check.log"] }],
+          findings: [], pending_verification: pending,
+        },
+      });
+    }
+
+    const stage = /stage ([a-z-]+)\./.exec(prompt)?.[1];
+    assert.ok(stage, prompt);
+    const phaseArg = /--phase ([a-z-]+)/.exec(prompt)?.[1];
+    if (!results.length) {
+      stages.push(stage);
+      if (stage === "revalidate" && phaseArg) revalidatePhases.push(phaseArg);
+    }
+    const last = results.at(-1) ?? "";
+    if (last.includes("Gate passed") || last.includes("Script failed") || last.includes("Workflow paused")) return { content: "Stage turn finished." };
+
+    let script;
+    switch (stage) {
+      case "decision":
+        script = codeWrite(`.ai/decision/${id}.md`, "- **结论**: Proceed") +
+          codeWrite(`.ai/decision-log/${id}.md`, "Confirmed") + checkpoint;
+        break;
+      case "prd":
+        script = codeWrite(`.ai/prd/mobile/${id}.md`, "# Mobile PRD") + checkpoint;
+        break;
+      case "design":
+        if (!results.length) {
+          designAttempts += 1;
+          script = 'return await tools.workflow_agent({kind:"design",module:"flutter",handoff:"Draft flutter design."});';
+        } else if (designAttempts === 1) {
+          script = codeWrite(`.ai/design/${id}/flutter.md`, "# Flutter module design") +
+            codeWrite(`.ai/design/${id}.md`, "Design complete") +
+            'return await tools.workflow_checkpoint({outcome:"completed", phases:["flutter-demo","flutter"]});';
+        } else {
+          script = `return await tools.workflow_checkpoint({outcome:"completed", phases:${JSON.stringify(activePhases)}});`;
+        }
+        break;
+      case "backend":
+      case "flutter":
+      case "flutter-demo":
+      case "revalidate": {
+        const currentPhase = stage === "revalidate" ? phaseArg : stage;
+        if (!results.length) {
+          const code = stage === "backend" ? codeWrite("api.txt", "backend v1")
+            : stage === "flutter" ? codeWrite("lib.dart", "flutter v1")
+              : stage === "flutter-demo" ? codeWrite("patrol_test.dart", "demo v1") : "";
+          script = code + codeWrite(".ai/check.log", "passed") +
+            `return await tools.workflow_agent({kind:"accept",handoff:"Accept ${currentPhase}."});`;
+          break;
+        }
+        const report = last.match(/\.ai\/quality\/[\w.-]+\.md/)?.[0];
+        assert.ok(report, last);
+        if (currentPhase === "flutter") {
+          assert.match(last, /"flutter":false/);
+          assert.match(last, /"flutter_demo":false/);
+        }
+        reports[currentPhase] = report;
+        const phasesObj = {};
+        for (const phase of activePhases) {
+          if (reports[phase]) {
+            phasesObj[phase] = {
+              status: "completed",
+              tasks: {
+                dev: { status: "completed", evidence: [".ai/check.log"] },
+                accept: { status: "completed", evidence: [reports[phase]] },
+              },
+            };
+          }
+        }
+        const state = {
+          feature: id, current_phase: null, active_phases: activePhases,
+          sources: { design: { documents: [`.ai/design/${id}.md`] } },
+          phases: phasesObj,
+        };
+        script = codeWrite(`.ai/super-run/${id}/.state.json`, JSON.stringify(state)) + checkpoint;
+        break;
+      }
+      case "simplify": {
+        if (!results.length) {
+          simplifyRuns += 1;
+          script = 'return await tools.workflow_review_agents({tasks:[{role:"simplify-reviewer",handoff:"Cleanup"}]});';
+          break;
+        }
+        const report = `.ai/quality/simplify-20261201-10000${simplifyRuns}.md`;
+        const edit = simplifyRuns === 1 ? codeWrite("lib.dart", "flutter simplified") : codeWrite("patrol_test.dart", "demo simplified");
+        script = edit + codeWrite(report, "## 结论\nCleaned up") +
+          `return await tools.workflow_checkpoint({outcome:"completed", report:${JSON.stringify(report)}});`;
+        break;
+      }
+      case "review": {
+        if (!results.length) {
+          script = 'return await tools.workflow_review_agents({tasks:[{role:"review-finder",handoff:"Check"}]});';
+          break;
+        }
+        if (results.length === 1) {
+          script = 'return await tools.workflow_review_agents({tasks:[{role:"review-verifier",handoff:"Verify"}]});';
+          break;
+        }
+        const report = ".ai/quality/review-20261201-100000.md";
+        script = codeWrite(report, "## 结论\nReviewed\n\n## Fixes\nNone") +
+          `return await tools.workflow_checkpoint({outcome:"completed", report:${JSON.stringify(report)}});`;
+        break;
+      }
+      case "push":
+        if (!results.length) script = 'return await tools.workflow_push({message:"feat: deliver batch"});';
+        else script = checkpoint;
+        break;
+      default:
+        throw new Error(`Unexpected stage: ${stage}`);
+    }
+    return toolCall(request, "codemode", { code: script });
+  }, {
+    "t-tools source/protocols/task-phase-execution.md": multiStackProtocol,
+    "t-tools source/protocols/agent-task-output-contract.md": JSON.stringify({
+      task_completion: { change_scope: {
+        backend: false, frontend: false, extension: false, miniapp: false, flutter: false,
+        shopify_app: false, shopify_extension: false, web_demo: false, extension_demo: false, flutter_demo: false,
+      } },
+    }),
+    "t-tools source/agents/flutter-design.md": "# Design flutter module",
+    "t-tools source/agents/backend-accept.md": "# Accept backend",
+    "t-tools source/agents/flutter-accept.md": "# Accept flutter",
+    "t-tools source/agents/flutter-demo-accept.md": "# Accept flutter demo",
+    "t-tools source/agents/frontend-accept.md": "# Accept frontend",
+    "t-tools source/agents/extension-accept.md": "# Accept extension",
+    "t-tools source/agents/miniapp-accept.md": "# Accept miniapp",
+    "t-tools source/agents/shopify-accept.md": "# Accept shopify",
+    "t-tools source/agents/extension-demo-accept.md": "# Accept extension demo",
+  });
+
+  const client = project.open("flutter-workflow");
+  client.send({ type: "prompt", message: `/workflow ${id} Build login flow with Flutter and Patrol demo` });
+  await client.next(notice("Implementation phases must precede Demo phases"));
+  client.send({ type: "prompt", message: `/workflow ${id}` });
+  await client.next(notice("passed local acceptance"));
+
+  assert.deepEqual(designRoles, ["flutter-design", "flutter-design"]);
+  assert.deepEqual(stages, [
+    "decision", "prd", "design", "design",
+    "backend", "flutter", "simplify", "review", "revalidate", "revalidate", "push",
+    "flutter-demo", "simplify", "revalidate", "push",
+  ]);
+  assert.deepEqual(revalidatePhases, ["backend", "flutter", "flutter-demo"]);
+  assert.deepEqual(acceptRoles, [
+    "backend-accept", "flutter-accept",
+    "backend-accept", "flutter-accept",
+    "flutter-demo-accept", "flutter-demo-accept",
+  ]);
+  assert.equal(flutterDemoSawUpstream, true);
+  assert.equal(git(project.project, "rev-list", "--count", "HEAD"), "3");
+  assert.equal(git(project.project, "rev-parse", "HEAD"), git(project.project, "ls-remote", "origin", "refs/heads/main").split(/\s+/)[0]);
 });
 
 test("a missing required MCP pauses the active stage", { timeout: 30_000 }, async (t) => {
@@ -410,13 +696,149 @@ test("a missing required MCP pauses the active stage", { timeout: 30_000 }, asyn
   assert.match(blocked.message, /paused at decision/);
 });
 
+test("real Pi rejects an unusable workflow model config before starting a stage", { timeout: 30_000 }, async (t) => {
+  const requests = [];
+  const cases = [
+    [{ models: { stages: { desgin: "fixture/workflow-test" } } }, /unknown stages desgin\. Valid: .*design.*implementation.*web-demo/],
+    [{ models: { roles: { reviewer: "fixture/workflow-test" } } }, /unknown roles reviewer\. Valid: design, accept, simplify-reviewer, review-finder, review-verifier/],
+    [{ models: { default: "fixture/missing-model" } }, /Workflow model for default "fixture\/missing-model" is not an available model/],
+    [{ models: { stages: 3 } }, /stages must map names to "provider\/id" strings/],
+  ];
+  for (const [source, expected] of cases) {
+    const project = await fixture(t, (request) => {
+      requests.push(request);
+      return { content: "Unexpected model request." };
+    }, {}, { source });
+    const client = project.open();
+    client.send({ type: "prompt", message: "/workflow invalid Add a small change" });
+    const error = await client.next(notice("Workflow:"));
+    assert.match(error.message, expected);
+    assert.equal(requests.length, 0, "no stage session starts");
+    await client.close();
+  }
+});
+
+test("loadPhaseCatalog and validateActivePhases parse general and multi-stack protocols", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-phase-catalog-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(join(dir, "protocols"), { recursive: true });
+  await mkdir(join(dir, "agents"), { recursive: true });
+  for (const role of ["project-accept", "web-demo-accept", "backend-accept", "frontend-accept", "extension-accept",
+    "miniapp-accept", "flutter-accept", "shopify-accept", "extension-demo-accept", "flutter-demo-accept",
+    "a-accept", "b-accept", "showcase-accept"]) {
+    await writeFile(join(dir, "agents", `${role}.md`), `# ${role}`);
+  }
+
+  await writeFile(join(dir, "protocols/task-phase-execution.md"), generalProtocol);
+  const general = await loadPhaseCatalog(dir);
+  assert.deepEqual(general.supported, ["implementation", "web-demo"]);
+  assert.deepEqual(general.implementation, ["implementation"]);
+  assert.deepEqual(general.demo, ["web-demo"]);
+  assert.deepEqual(general.acceptRoles, { implementation: "project-accept", "web-demo": "web-demo-accept" });
+
+  await writeFile(join(dir, "protocols/task-phase-execution.md"), multiStackProtocol);
+  const multi = await loadPhaseCatalog(dir);
+  assert.deepEqual(multi.demo, ["web-demo", "extension-demo", "flutter-demo"]);
+  assert.equal(multi.acceptRoles["flutter"], "flutter-accept");
+  assert.equal(multi.acceptRoles["flutter-demo"], "flutter-demo-accept");
+  assert.equal(multi.acceptRoles["shopify-app"], "shopify-accept");
+  assert.equal(multi.acceptRoles["shopify-extension"], "shopify-accept");
+
+  assert.deepEqual(validateActivePhases(["backend", "flutter", "flutter-demo"], multi), ["backend", "flutter", "flutter-demo"]);
+  assert.throws(() => validateActivePhases(["flutter-demo", "flutter"], multi), /precede Demo/);
+  assert.throws(() => validateActivePhases(["unknown"], multi), /Unsupported delivery phases/);
+  assert.throws(() => validateActivePhases(["flutter", "flutter"], multi), /without duplicates/);
+
+  await writeFile(join(dir, "protocols/task-phase-execution.md"), [
+    "# Task Phase Execution Contract",
+    "## Phases",
+    "`supported_phases` 为 `impl-a`, `impl-b`, `impl-a-demo`, `impl-b-demo`。非Demo阶段为 `impl-a`, `impl-b`。Demo phases are `impl-a-demo`, `impl-b-demo`. The runner is `t-super-run`.",
+    "## Role Mapping",
+    "| phase | dev | test（按需） | accept |",
+    "| --- | --- | --- | --- |",
+    "| impl-a | a-dev | | a-accept |",
+    "| impl-b | b-dev | — | b-accept |",
+    "| impl-a-demo | a-dev | 不适用 | a-accept |",
+    "| impl-b-demo | b-dev | 不适用 | b-accept |",
+  ].join("\n"));
+  const hostile = await loadPhaseCatalog(dir);
+  assert.deepEqual(hostile.supported, ["impl-a", "impl-b", "impl-a-demo", "impl-b-demo"]);
+  assert.deepEqual(hostile.demo, ["impl-a-demo", "impl-b-demo"]);
+
+  await writeFile(join(dir, "protocols/task-phase-execution.md"), [
+    "# Task Phase Execution Contract",
+    "## Phases",
+    "`supported_phases` 为 `impl-a`, `showcase`。",
+    "## Role Mapping",
+    "| phase | dev | test（按需） | accept |",
+    "| --- | --- | --- | --- |",
+    "| impl-a | a-dev | | a-accept |",
+    "| showcase | showcase-dev | — | showcase-accept |",
+  ].join("\n"));
+  const fallback = await loadPhaseCatalog(dir);
+  assert.deepEqual(fallback.demo, ["showcase"]);
+  assert.deepEqual(fallback.implementation, ["impl-a"]);
+
+  await writeFile(join(dir, "protocols/task-phase-execution.md"), [
+    "# Task Phase Execution Contract",
+    "## Phases",
+    "`supported_phases` 为 `mobile`。",
+    "## Role Mapping",
+    "| phase | dev | test（按需） | accept |",
+    "| --- | --- | --- | --- |",
+    "| mobile | mobile-dev | mobile-test | mobile-accept |",
+  ].join("\n"));
+  await assert.rejects(loadPhaseCatalog(dir), /Missing accept role file for phase mobile/);
+});
+
+test("workflow model references resolve provider/id[:thinking] and fall back in order", () => {
+  const models = [
+    { provider: "fixture", id: "workflow-test" },
+    { provider: "fixture", id: "workflow-strong" },
+    { provider: "openrouter", id: "qwen/qwen3-coder:exacto" },
+  ];
+  const ctx = { thinkingLevel: "high", modelRegistry: { getAvailable: () => models } };
+  assert.deepEqual(resolveReference(ctx, "fixture/workflow-test"), { model: models[0], thinkingLevel: "high" });
+  assert.deepEqual(resolveReference(ctx, "fixture/workflow-strong:low"), { model: models[1], thinkingLevel: "low" });
+  assert.deepEqual(resolveReference(ctx, "openrouter/qwen/qwen3-coder:exacto"), { model: models[2], thinkingLevel: "high" });
+  assert.throws(() => resolveReference(ctx, "fixture/missing"), /is not an available model\. Available: fixture\/workflow-test, fixture\/workflow-strong/);
+  assert.throws(() => resolveReference(ctx, "fixture/workflow-test:sideways"), /is not an available model/);
+  assert.throws(() => resolveReference(ctx, "workflow-test"), /must use provider\/id/);
+
+  assert.deepEqual(readModelConfig(undefined), {});
+  assert.deepEqual(readModelConfig(null), {});
+  assert.throws(() => readModelConfig([]), /"models" must be an object/);
+  assert.throws(() => readModelConfig({ stage: {} }), /unknown keys stage\. Use default, stages and roles/);
+  assert.throws(() => readModelConfig({ default: "" }), /"default" must be a "provider\/id" string/);
+  assert.throws(() => readModelConfig({ roles: ["accept"] }), /roles must map names/);
+
+  const config = readModelConfig({
+    default: "fixture/workflow-test", stages: { design: "fixture/workflow-strong" }, roles: { accept: "fixture/workflow-strong:low" },
+  });
+  assert.deepEqual(selectModel(ctx, config, "implementation"), { model: models[0], thinkingLevel: "high" });
+  assert.deepEqual(selectModel(ctx, config, "design"), { model: models[1], thinkingLevel: "high" });
+  assert.deepEqual(selectModel(ctx, config, "design", "accept"), { model: models[1], thinkingLevel: "low" });
+  assert.deepEqual(selectModel(ctx, config, "implementation", "review-finder"), { model: models[0], thinkingLevel: "high" });
+  assert.equal(selectModel(ctx, readModelConfig(undefined), "design", "accept"), undefined);
+
+  validateModelConfig(ctx, config, ["decision", "design", "implementation"], ["accept", "review-finder"]);
+  assert.throws(() => validateModelConfig(ctx, { stages: { desgin: "fixture/workflow-test" } }, ["design"], []), /unknown stages desgin\. Valid: design\./);
+  assert.throws(() => validateModelConfig(ctx, { roles: { accept: "fixture/missing" } }, [], ["accept"]),
+    /Workflow model for roles\.accept "fixture\/missing" is not an available model/);
+});
+
 test("the implementation gate can close without Demo and rejects altered review evidence", async (t) => {
   const cwd = await mkdtemp(join(tmpdir(), "pi-workflow-gates-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const report = ".ai/quality/project-accept-smoke.md";
   const documents = [".ai/design/smoke.md"];
   const state = join(cwd, ".ai/super-run/smoke/.state.json");
-  for (const path of [state, join(cwd, report)]) await mkdir(dirname(path), { recursive: true });
+  const protocol = join(cwd, "protocols/task-phase-execution.md");
+  for (const path of [state, join(cwd, report), protocol]) await mkdir(dirname(path), { recursive: true });
+  await mkdir(join(cwd, "agents"), { recursive: true });
+  await writeFile(join(cwd, "agents/project-accept.md"), "# accept");
+  await writeFile(join(cwd, "agents/web-demo-accept.md"), "# accept");
+  await writeFile(protocol, generalProtocol);
   await writeFile(join(cwd, report), "Independent review");
   await writeFile(state, JSON.stringify({
     feature: "smoke", current_phase: null, active_phases: ["implementation"],
@@ -429,9 +851,29 @@ test("the implementation gate can close without Demo and rejects altered review 
   const receipt = { path: report, sha256: createHash("sha256").update("Independent review").digest("hex"), pending: [] };
   const pi = { exec: async () => ({ code: 0, stdout: JSON.stringify({ status: "passed", design_documents: documents }) }) };
   const run = { id: "smoke", cwd, source: cwd, stage: "implementation", reviews: { implementation: receipt } };
-  assert.equal(await nextStage(pi, run), undefined);
+  const catalog = await loadPhaseCatalog(cwd);
+  assert.equal((await checkDeliveryPhase(pi, run, "implementation", catalog)).next, undefined);
   receipt.pending.push({ scenario: "Verify failure handling", owner: "accept", location: ".ai/check.log" });
-  await assert.rejects(nextStage(pi, run), /pending verification/);
+  await assert.rejects(checkDeliveryPhase(pi, run, "implementation", catalog), /pending verification/);
   await writeFile(join(cwd, report), "Changed after review");
-  await assert.rejects(nextStage(pi, run), /independent report changed/);
+  await assert.rejects(checkDeliveryPhase(pi, run, "implementation", catalog), /independent report changed/);
+});
+
+test("the review gate accepts an empty Fixes section but rejects missing or pending ones", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-quality-report-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const report = ".ai/quality/review-20261201-000000.md";
+  const run = { cwd, source: cwd };
+  const since = Date.now() - 1000;
+  const write = async (content) => {
+    await mkdir(dirname(join(cwd, report)), { recursive: true });
+    await writeFile(join(cwd, report), content);
+  };
+
+  await write("## 结论\nReview complete\n\n## Fixes\n");
+  await checkQualityReport(run, "review", report, since);
+  await write("## 结论\nReview complete\n\n## Fixes\n- R1 | app.txt:1 | pending | Needs another check\n");
+  await assert.rejects(checkQualityReport(run, "review", report, since), /unresolved fixes/);
+  await write("## 结论\nReview complete\n");
+  await assert.rejects(checkQualityReport(run, "review", report, since), /missing the Fixes section/);
 });

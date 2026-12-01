@@ -5,6 +5,11 @@
       "exposure": "codemode",
       "description": "Look up current library documentation with resolve-library-id and query-docs."
     },
+    "exa": {
+      "url": "https://mcp.exa.ai/mcp",
+      "exposure": "codemode",
+      "description": "Search the live web with web_search_exa and fetch page content with web_fetch_exa; use for anything Context7 docs do not cover."
+    },
     "figma": {
       "url": "https://mcp.figma.com/mcp",
       "exposure": "codemode",
@@ -13,7 +18,7 @@
     "chrome-devtools": {
       "command": "npx",
       "args": ["--yes", "chrome-devtools-mcp@1.14.0", "--headless", "--isolated", "--no-usage-statistics"],
-      "enabled": false,
+      "enabled": true,
       "exposure": "codemode",
       "description": "Inspect pages, screenshots, console logs, and network evidence in a dedicated Chrome instance."
     }

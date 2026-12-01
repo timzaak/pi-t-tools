@@ -2,9 +2,10 @@ import {
   createAgentSession, createCodemodeExtension, createMcpExtension, DefaultResourceLoader,
   getAgentDir, SessionManager, SettingsManager, type ExtensionAPI, type ExtensionContext, type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
+import type { Selection } from "./workflow-models.ts";
 
 export async function runStageSession(
-  pi: ExtensionAPI, ctx: ExtensionContext, extension: ExtensionFactory, prompt: string, signal: AbortSignal,
+  pi: ExtensionAPI, ctx: ExtensionContext, extension: ExtensionFactory, prompt: string, selection: Selection, signal: AbortSignal,
 ) {
   const agentDir = getAgentDir();
   const settingsManager = SettingsManager.inMemory(pi.getSettings(), { projectTrusted: ctx.isProjectTrusted() });
@@ -23,7 +24,7 @@ export async function runStageSession(
   await resourceLoader.reload();
   signal.throwIfAborted();
   const { session } = await createAgentSession({
-    cwd: ctx.cwd, agentDir, model: ctx.model, thinkingLevel: ctx.thinkingLevel, settingsManager, resourceLoader,
+    cwd: ctx.cwd, agentDir, model: selection.model, thinkingLevel: selection.thinkingLevel, settingsManager, resourceLoader,
     tools: ["+codemode"], sessionManager: SessionManager.inMemory(ctx.cwd),
   });
   const abort = () => { void session.abort(); };

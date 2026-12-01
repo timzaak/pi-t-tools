@@ -9,18 +9,37 @@ export function parseJson(text: string, label: string): any {
   }
 }
 
-export async function resolveSource(cwd: string): Promise<string> {
-  let root = process.env.CLAUDE_PLUGIN_ROOT || process.env.T_TOOLS_ROOT;
-  if (!root) {
+/** Shared identifier grammar for t-tools phases, roles and modules. */
+export const slugPattern = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
+
+/** Extract the body between a `## heading` line and the next `##` heading. */
+export function section(text: string, heading: string): string {
+  const match = new RegExp(`^##\\s+${heading}\\s*$`, "im").exec(text);
+  if (!match) return "";
+  const rest = text.slice(match.index + match[0].length);
+  const next = /^##\s+/m.exec(rest);
+  return next ? rest.slice(0, next.index) : rest;
+}
+
+export async function resolveSource(
+  cwd: string, options: { models?: boolean } = {},
+): Promise<{ root: string; models?: unknown }> {
+  // The env override only replaces root; per-machine models are still read from the config file.
+  const envRoot = process.env.CLAUDE_PLUGIN_ROOT || process.env.T_TOOLS_ROOT;
+  let config: Record<string, unknown> = {};
+  if (!envRoot || options.models) {
     const configPath = join(cwd, ".agents", "t-tools-source.json");
-    let config: string;
     try {
-      config = await readFile(configPath, "utf8");
+      const parsed = parseJson(await readFile(configPath, "utf8"), `The t-tools source config at ${configPath}`);
+      config = parsed && typeof parsed === "object" ? parsed : {};
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      throw new Error("Set T_TOOLS_ROOT to your t-tools checkout or run t-init for this project.");
     }
-    root = parseJson(config, `The t-tools source config at ${configPath}`)?.root;
+  }
+  let root = envRoot;
+  if (!root) {
+    if (!("root" in config)) throw new Error("Set T_TOOLS_ROOT to your t-tools checkout or run t-init for this project.");
+    root = config.root as string;
   }
   if (typeof root !== "string" || !isAbsolute(root)) {
     throw new Error("The t-tools source path must be an absolute path.");
@@ -28,7 +47,7 @@ export async function resolveSource(cwd: string): Promise<string> {
   const manifestPath = join(root, ".claude-plugin", "plugin.json");
   const manifest = parseJson(await readFile(manifestPath, "utf8"), `The plugin manifest at ${manifestPath}`);
   if (manifest?.name !== "t-tools") throw new Error(`Invalid t-tools source at ${root}.`);
-  return root;
+  return { root, models: config.models };
 }
 
 export async function isFile(path: string): Promise<boolean> {

@@ -19,7 +19,7 @@ export default function tTool(pi: ExtensionAPI) {
     description: "Run a t-tools skill or list available skills",
     async handler(args, ctx) {
       try {
-        const root = await resolveSource(ctx.cwd);
+        const { root } = await resolveSource(ctx.cwd);
         const input = args.trim();
         if (!input) {
           ctx.ui.notify(`t-tools skills: ${await listSkills(root)}`, "info");

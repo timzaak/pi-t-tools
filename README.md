@@ -13,7 +13,7 @@ npm exec -- pi --approve
 
 `--approve` 让 Pi 在本次启动中加载项目的 `.pi/settings.json` 和 `.pi/mcp.json`。项目以 `codemode.mode: "only"` 运行，模型通过内置 Codemode 调用工具。Pi 的模型登录使用 `/login`，MCP 授权使用 `/mcp`。
 
-扩展按 `CLAUDE_PLUGIN_ROOT`、`T_TOOLS_ROOT`、目标项目根目录的 `.agents/t-tools-source.json` 顺序查找源码。新机器可把 `T_TOOLS_ROOT` 设为本机 t-tools checkout 的绝对路径，也可以用 `t-init` 记录本机路径。请从目标项目的根目录启动 Pi。
+扩展按 `CLAUDE_PLUGIN_ROOT`、`T_TOOLS_ROOT`、目标项目根目录的 `.agents/t-tools-source.json` 顺序查找源码。新机器可把 `T_TOOLS_ROOT` 设为本机 t-tools checkout 的绝对路径，也可以用 `t-init` 记录本机路径。请从目标项目的根目录启动 Pi。该文件的 `models` 段可为工作流各阶段指定模型，见[按阶段选择模型](#按阶段选择模型)。
 
 在另一个项目中使用时，从目标项目根目录运行 `pi install <本扩展包的绝对路径> --local`，再按需合并本项目的 Codemode 设置和 MCP 配置，并配置 t-tools 源。
 
@@ -24,8 +24,9 @@ npm exec -- pi --approve
 | MCP | 启用和验证 |
 | --- | --- |
 | Context7 | 使用标准远程端点。让 Codemode 先调用 `resolve_library_id`，再用返回的库 ID 调用 `query_docs`。如果需要使用账号额度，可以按官方文档切换到 OAuth 端点或用环境变量配置 API key。 |
+| Exa | 免 key 即可用，但有速率限制；用于 Context7 覆盖不到的网络搜索和网页抓取。先用 `describeNamespace("mcp__exa")` 查工具，再调用 `web_search_exa`。需要更高额度时，给该条目加 `"headers": {"x-api-key": "${EXA_API_KEY}"}` 并导出该变量；变量缺失时 Pi 会拒绝连接该服务器。 |
 | Figma | 在 `/mcp` 里选择 `figma` 并授权。用一个你有权限的节点验证 `get_metadata`。素材工作流还依赖远程工具 `download_assets`。Figma 对客户端和账号有接入限制，以实际授权结果为准。 |
-| Chrome DevTools | 默认关闭。需要浏览器检查时，在 `/mcp` 中启用 `chrome-devtools`，再调用 `list_pages`。它启动独立的无头 Chrome，需要本机安装 Chrome。 |
+| Chrome DevTools | 默认启用。连接后调用 `list_pages` 验证，不需要时在 `/mcp` 中停用。它启动独立的无头 Chrome，需要本机安装 Chrome。 |
 
 Figma 使用官方远程 OAuth 端点，授权信息由 Pi 保存在本机。服务器连接后，可在 Codemode 用 `describeNamespace("mcp__context7")`、`describeNamespace("mcp__figma")` 或 `searchTools()` 查到工具和参数。Codemode 的 JavaScript 调用名会把连字符转换为下划线，例如 `tools.mcp__context7__resolve_library_id(...)`。
 
@@ -33,17 +34,49 @@ Figma 素材转换所需的 `ffmpeg`、`ffprobe`、`svgo` 和 `kyz` 由 t-tools 
 
 ## 运行工作流
 
-在启用了 Codemode 的 Pi 会话里给出任务 ID 和开发目标。运行此命令会在实现验收后自动提交，并推送到当前分支已经配置的上游。推送使用目标项目的本地 CI。
+在启用了 Codemode 的 Pi 会话里给出任务 ID 和开发目标。运行此命令会从当前 `t-tools` 源的 `protocols/task-phase-execution.md` 解析适用阶段与角色，并在实现阶段与 Demo 阶段验收后自动提交并推送到当前分支已经配置的上游。推送使用目标项目的本地 CI。
 
 ```text
 /workflow csv-export 给报表列表增加 CSV 导出，沿用当前筛选条件
 ```
 
-Pi 为立项、按需预研、PRD、技术设计、实现等各阶段创建独立上下文，通过 `.ai/` 中的产物交接。需要人工裁决时，在原 Pi 会话的选择菜单或文本框里回答。模块设计、验收和代码审查可以派发给另外的只读子会话。
+Pi 为立项、按需预研、PRD、技术设计、各交付阶段等创建独立上下文，通过 `.ai/` 中的产物交接。设计阶段会在门禁中确认本次适用的交付阶段顺序（如 `implementation -> web-demo`，或 `backend -> flutter -> flutter-demo`）。需要人工裁决时，在原 Pi 会话的选择菜单或文本框里回答。模块设计、验收和代码审查可以派发给另外的只读子会话。
 
-实现、测试和独立验收完成后，依次运行 `t-simplify`、`t-review --fix` 和 `t-push`。如果验收后代码有变动，补跑受影响的验证并重新独立验收。远端确认提交后，按设计继续下一适用阶段，例如 Web Demo。目标项目应在 Git 中忽略本地 `.ai/` 草稿和证据。正式 PRD 发布通过下方入口单独触发。
+所有实现阶段完成实现、测试和独立验收后，统一依次运行 `t-simplify`、`t-review --fix` 和 `t-push`。如果验收后代码有变动，补跑受影响的验证并重新独立验收。远端确认提交后，按设计继续适用 Demo 阶段（如 `web-demo`、`flutter-demo`、`extension-demo`）。Demo 阶段完成独立验收后，跳过 `t-review`，只运行 `t-simplify`（若有代码变动则补跑重新独立验收）并自动执行 `t-push`。目标项目应在 Git 中忽略本地 `.ai/` 草稿和证据。正式 PRD 发布通过下方入口单独触发。
 
 运行 `/workflow csv-export --pause` 可暂停。取消、退出或遇到阻塞后，重新打开原 Pi 会话运行 `/workflow csv-export`，恢复待答问题或当前阶段。推送失败时保留 t-push 的恢复记录，重试使用同一次推送会话。
+
+### 按阶段选择模型
+
+不同阶段可以使用不同的模型。在目标项目的 `.agents/t-tools-source.json` 中与 `root` 并列写入 `models` 段：
+
+```json
+{
+  "root": "C:/code/ai/web-dev-skills",
+  "models": {
+    "default": "anthropic/claude-sonnet-4-5",
+    "stages": {
+      "decision": "openai/gpt-5:low",
+      "design": "anthropic/claude-opus-4-6:high",
+      "implementation": "anthropic/claude-sonnet-4-5:high",
+      "review": "anthropic/claude-opus-4-6",
+      "push": "anthropic/claude-haiku-4-5"
+    },
+    "roles": {
+      "accept": "anthropic/claude-opus-4-6",
+      "review-verifier": "anthropic/claude-opus-4-6"
+    }
+  }
+}
+```
+
+模型引用使用 Pi 的 `provider/id` 格式，必须带 provider 前缀，可追加 `:thinking` 指定思考等级（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`）。可用模型以 Pi 中已登录或已配置凭据的为准，用 `/model` 查看列表。未写 `:thinking` 时沿用当前会话的思考等级。
+
+- `stages` 的键：`decision`、`research`、`prd`、`design`、`simplify`、`review`、`revalidate`、`push`，以及当前 t-tools 源协议里的交付阶段 id（如 `implementation`、`web-demo`）。
+- `roles` 的键：`design`（模块设计起草）、`accept`（独立验收）、`simplify-reviewer`、`review-finder`、`review-verifier`，对应各阶段派发的只读子会话。
+- 解析顺序：`roles` 中该角色的配置，其次所在阶段在 `stages` 中的配置，再次 `default`，都没有时继承当前 Pi 会话的模型。
+
+`/workflow` 启动或恢复时会校验键名和每个模型是否可用，不合法时报告具体错误且不启动任何阶段；状态栏会显示当前阶段实际使用的模型。即使 `root` 来自环境变量，`models` 仍从该文件读取。该文件按机器生效且已被 Git 忽略，由 `t-init` 写入；`t-init` 重跑只更新 `root` 与 `revision`，保留 `models` 段。
 
 ## 手动调用阶段
 

@@ -3,3 +3,4 @@ node_modules/
 .agents/t-tools-source.json
 .ai/
 .zcode/
+.pi/mcp.json

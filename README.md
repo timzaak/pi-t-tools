@@ -19,12 +19,12 @@ npm exec -- pi --approve
 
 ## MCP 接入
 
-服务器按 [t-tools README](https://github.com/timzaak/web-dev-skills) 的工具要求配置在 [`.pi/mcp.json`](.pi/mcp.json)。进入 Pi 后打开 `/mcp` 查看连接状态并授权。
+服务器按 [t-tools README](https://github.com/timzaak/web-dev-skills) 的工具要求配置在 `.pi/mcp.json`。该文件含密钥，已 gitignore；首次使用复制 [`.pi/mcp.json.example`](.pi/mcp.json.example) 并填入密钥。进入 Pi 后打开 `/mcp` 查看连接状态并授权。
 
 | MCP | 启用和验证 |
 | --- | --- |
 | Context7 | 使用标准远程端点。让 Codemode 先调用 `resolve_library_id`，再用返回的库 ID 调用 `query_docs`。如果需要使用账号额度，可以按官方文档切换到 OAuth 端点或用环境变量配置 API key。 |
-| Exa | 免 key 即可用，但有速率限制；用于 Context7 覆盖不到的网络搜索和网页抓取。先用 `describeNamespace("mcp__exa")` 查工具，再调用 `web_search_exa`。需要更高额度时，给该条目加 `"headers": {"x-api-key": "${EXA_API_KEY}"}` 并导出该变量；变量缺失时 Pi 会拒绝连接该服务器。 |
+| 智谱 Web Search | 使用 Coding Plan 的联网搜索 MCP，额度走套餐积分。服务器名为 `web-search`，`Authorization` 的 `Bearer` 密钥直接写在本地 `.pi/mcp.json`（该文件不入库，从 example 复制后填入）。先 `describeNamespace("mcp__web-search")` 查工具，再调用 `web_search_prime`，可用 `search_recency_filter` 和 `search_domain_filter` 收窄范围。密钥无法解析时 Pi 会拒绝连接该服务器。 |
 | Figma | 在 `/mcp` 里选择 `figma` 并授权。用一个你有权限的节点验证 `get_metadata`。素材工作流还依赖远程工具 `download_assets`。Figma 对客户端和账号有接入限制，以实际授权结果为准。 |
 | Chrome DevTools | 默认启用。连接后调用 `list_pages` 验证，不需要时在 `/mcp` 中停用。它启动独立的无头 Chrome，需要本机安装 Chrome。 |
 

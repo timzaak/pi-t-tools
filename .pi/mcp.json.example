@@ -5,10 +5,13 @@
       "exposure": "codemode",
       "description": "Look up current library documentation with resolve-library-id and query-docs."
     },
-    "exa": {
-      "url": "https://mcp.exa.ai/mcp",
+    "web-search": {
+      "url": "https://open.bigmodel.cn/api/mcp/web_search_prime/mcp",
+      "headers": {
+        "Authorization": "Bearer <ZHIPU_API_KEY>"
+      },
       "exposure": "codemode",
-      "description": "Search the live web with web_search_exa and fetch page content with web_fetch_exa; use for anything Context7 docs do not cover."
+      "description": "Search the live web with web_search_prime (Zhipu Web Search); supports search_domain_filter and search_recency_filter, returns title/link/content JSON."
     },
     "figma": {
       "url": "https://mcp.figma.com/mcp",

@@ -1,10 +1,17 @@
 # Pi t-tools
 
-在 Pi 里用 `/t-tool` 调用本地 t-tools 仓库的工作流。扩展把 skill 路径、源码根目录和原始参数交给当前 Pi 会话，阶段规则与状态由 t-tools 管理。
+在 Pi 里用 `/t-tool` 调用本地 t-tools 仓库的工作流。扩展把 skill 路径、源码根目录和原始参数交给当前 Pi 会话，阶段规则与状态由 t-tools 管理。日常工作从两个入口进入：`/workflow` 推进已授权的阶段，`/t-tool` 执行单个 skill。
 
-## 启动
+## 使用前提
 
-在本项目根目录运行以下命令。需要 Node.js 22.19 或更高版本，开发依赖锁定 Pi 1.7.0。
+- Node.js 22.19 或更高版本。
+- Pi 1.8.0 或更高版本。
+- 本机一份 t-tools checkout 作为源码，见[配置 t-tools 源](#配置-t-tools-源)。
+- 按需配置的 MCP 服务，见[MCP 接入](#mcp-接入)。
+
+## 在项目中启用
+
+在本仓库根目录运行以下命令，直接体验扩展：
 
 ```powershell
 npm ci --ignore-scripts
@@ -13,9 +20,11 @@ npm exec -- pi --approve
 
 `--approve` 让 Pi 在本次启动中加载项目的 `.pi/settings.json` 和 `.pi/mcp.json`。项目以 `codemode.mode: "only"` 运行，模型通过内置 Codemode 调用工具。Pi 的模型登录使用 `/login`，MCP 授权使用 `/mcp`。
 
-扩展按 `CLAUDE_PLUGIN_ROOT`、`T_TOOLS_ROOT`、目标项目根目录的 `.agents/t-tools-source.json` 顺序查找源码。新机器可把 `T_TOOLS_ROOT` 设为本机 t-tools checkout 的绝对路径，也可以用 `t-init` 记录本机路径。请从目标项目的根目录启动 Pi。该文件的 `models` 段可为工作流各阶段指定模型，见[按阶段选择模型](#按阶段选择模型)。
-
 在另一个项目中使用时，从目标项目根目录运行 `pi install <本扩展包的绝对路径> --local`，再按需合并本项目的 Codemode 设置和 MCP 配置，并配置 t-tools 源。
+
+## 配置 t-tools 源
+
+请从目标项目的根目录启动 Pi。扩展按 `CLAUDE_PLUGIN_ROOT`、`T_TOOLS_ROOT`、目标项目根目录的 `.agents/t-tools-source.json` 顺序查找源码。新机器可把 `T_TOOLS_ROOT` 设为本机 t-tools checkout 的绝对路径，也可以用 `t-init` 记录本机路径。该文件的 `models` 段可为工作流各阶段指定模型，见[按阶段选择模型](#按阶段选择模型)。
 
 ## MCP 接入
 
@@ -30,7 +39,7 @@ npm exec -- pi --approve
 
 Figma 使用官方远程 OAuth 端点，授权信息由 Pi 保存在本机。服务器连接后，可在 Codemode 用 `describeNamespace("mcp__context7")`、`describeNamespace("mcp__figma")` 或 `searchTools()` 查到工具和参数。Codemode 的 JavaScript 调用名会把连字符转换为下划线，例如 `tools.mcp__context7__resolve_library_id(...)`。
 
-Figma 素材转换所需的 `ffmpeg`、`ffprobe`、`svgo` 和 `kyz` 由 t-tools 的素材指南配置。详见 [Pi MCP 文档](https://github.com/earendil-works/pi/blob/v1.7.0/packages/coding-agent/docs/mcp.md)、[Context7 接入文档](https://context7.com/docs/resources/all-clients) 和 [Figma 远程接入文档](https://developers.figma.com/docs/figma-mcp-server/remote-server-installation/)。
+Figma 素材转换所需的 `ffmpeg`、`ffprobe`、`svgo` 和 `kyz` 由 t-tools 的素材指南配置。详见 [Pi MCP 文档](https://github.com/earendil-works/pi/blob/v1.8.0/packages/coding-agent/docs/mcp.md)、[Context7 接入文档](https://context7.com/docs/resources/all-clients) 和 [Figma 远程接入文档](https://developers.figma.com/docs/figma-mcp-server/remote-server-installation/)。
 
 ## 运行工作流
 
@@ -94,4 +103,6 @@ Pi 为立项、按需预研、PRD、技术设计、各交付阶段等创建独�
 
 无参数的 `/t-tool` 会列出可用 skill。
 
-本地检查入口见 [scripts/index.md](scripts/index.md) 。
+## 开发
+
+本节面向修改本扩展的开发者。开发依赖锁定 Pi 1.8.0。类型检查、Pi RPC 与工作流测试、本地 CI 和包内容检查的命令、前置条件和清理边界统一维护在 [scripts/index.md](scripts/index.md)，执行检查前先读该索引。

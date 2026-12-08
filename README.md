@@ -1,63 +1,80 @@
 # Pi t-tools
 
-在 Pi 里用 `/t-tool` 调用本地 t-tools 仓库的工作流。扩展把 skill 路径、源码根目录和原始参数交给当前 Pi 会话，阶段规则与状态由 t-tools 管理。日常工作从两个入口进入：`/workflow` 推进已授权的阶段，`/t-tool` 执行单个 skill。
+[中文](README.zh.md)
 
-## 使用前提
+This Pi extension connects [t-tools](https://github.com/timzaak/web-dev-skills) to your Pi session. Give it a task ID and a goal, and the workflow carries the task from requirement to delivery: on-demand research, PRD, technical design, staged implementation, independent acceptance, then a push to the upstream configured for the current branch. Skills, stage protocols, role specs, and verification scripts all resolve from a single t-tools checkout on your machine. The extension passes skill paths, the source root, and the raw arguments into the current Pi session; stage rules and state stay with t-tools.
 
-- Node.js 22.19 或更高版本。
-- Pi 1.8.0 或更高版本。
-- 本机一份 t-tools checkout 作为源码，见[配置 t-tools 源](#配置-t-tools-源)。
-- 按需配置的 MCP 服务，见[MCP 接入](#mcp-接入)。
+## What you can do
 
-## 在项目中启用
+Daily work has two entry points.
 
-在本仓库根目录运行以下命令，直接体验扩展：
+`/workflow` runs a task end to end. Each stage (decision, on-demand research, PRD, design, then the delivery stages confirmed by the design gate) runs in its own Pi context and hands off through on-disk artifacts under `.ai/`, so a long task does not grow a single session, and progress survives restarts:
+
+```text
+/workflow csv-export add CSV export to the report list, keeping the current filters
+```
+
+When a stage needs a human decision, the question appears in the original Pi session as a choice menu or a text box and stays open until you answer it. Pause with `/workflow csv-export --pause`; reopen the same session later and run `/workflow csv-export` to resume the pending question or the current stage.
+
+Implementation and testing happen inside their stages. Acceptance is done by a separate read-only session that re-checks the original evidence instead of re-running the work. After all implementation stages pass acceptance, the workflow runs `t-simplify`, `t-review --fix`, and `t-push` in order, pushes to the configured upstream, and only then starts the applicable demo stages (such as `web-demo`). Demo batches skip `t-review` and run `t-simplify` and `t-push` only.
+
+`/t-tool` runs a single skill from the configured source with its raw arguments, or lists every available skill when called without arguments:
+
+```text
+/t-tool t-how
+/t-tool t-decision sample-feature
+```
+
+Stages can run on different models, assigned per stage and per role; see [Per-stage models](#per-stage-models). MCP capabilities such as Context7, Figma, and Chrome DevTools are discovered at runtime through Codemode.
+
+## Quick start
+
+### Prerequisites
+
+- Node.js 22.19 or later.
+- Pi 1.8.0 or later.
+- A t-tools checkout on this machine as the source; see [Configure the t-tools source](#configure-the-t-tools-source).
+- MCP services configured as needed; see [MCP setup](#mcp-setup).
+
+### Try it in this repository
+
+From the repository root:
 
 ```powershell
 npm ci --ignore-scripts
 npm exec -- pi --approve
 ```
 
-`--approve` 让 Pi 在本次启动中加载项目的 `.pi/settings.json` 和 `.pi/mcp.json`。项目以 `codemode.mode: "only"` 运行，模型通过内置 Codemode 调用工具。Pi 的模型登录使用 `/login`，MCP 授权使用 `/mcp`。
+`--approve` makes Pi load this project's `.pi/settings.json` and `.pi/mcp.json` for the session. The project runs with `codemode.mode: "only"`: the model calls tools through the built-in Codemode. Log in to model providers with `/login`, and authorize MCP servers with `/mcp`.
 
-在另一个项目中使用时，从目标项目根目录运行 `pi install <本扩展包的绝对路径> --local`，再按需合并本项目的 Codemode 设置和 MCP 配置，并配置 t-tools 源。
+### Use it in another project
 
-## 配置 t-tools 源
+From the target project's root, run `pi install <absolute path to this package> --local`, merge this project's Codemode settings and MCP configuration into the target project as needed, then configure the t-tools source.
 
-请从目标项目的根目录启动 Pi。扩展按 `CLAUDE_PLUGIN_ROOT`、`T_TOOLS_ROOT`、目标项目根目录的 `.agents/t-tools-source.json` 顺序查找源码。新机器可把 `T_TOOLS_ROOT` 设为本机 t-tools checkout 的绝对路径，也可以用 `t-init` 记录本机路径。该文件的 `models` 段可为工作流各阶段指定模型，见[按阶段选择模型](#按阶段选择模型)。
+## Configuration
 
-## MCP 接入
+### Configure the t-tools source
 
-服务器按 [t-tools README](https://github.com/timzaak/web-dev-skills) 的工具要求配置在 `.pi/mcp.json`。该文件含密钥，已 gitignore；首次使用复制 [`.pi/mcp.json.example`](.pi/mcp.json.example) 并填入密钥。进入 Pi 后打开 `/mcp` 查看连接状态并授权。
+Start Pi from the target project's root. The extension looks for the source in this order: `CLAUDE_PLUGIN_ROOT`, `T_TOOLS_ROOT`, then `.agents/t-tools-source.json` in the target project root. On a new machine, set `T_TOOLS_ROOT` to the absolute path of your t-tools checkout, or run `t-init` to record the local path. The file's `models` section assigns models to workflow stages; see [Per-stage models](#per-stage-models).
 
-| MCP | 启用和验证 |
+### MCP setup
+
+Servers are configured in `.pi/mcp.json` following the tool requirements in the [t-tools README](https://github.com/timzaak/web-dev-skills). The file holds secrets and is gitignored: copy [`.pi/mcp.json.example`](.pi/mcp.json.example), fill in your keys, then open `/mcp` inside Pi to check connections and authorize.
+
+| MCP | Enabling and verifying |
 | --- | --- |
-| Context7 | 使用标准远程端点。让 Codemode 先调用 `resolve_library_id`，再用返回的库 ID 调用 `query_docs`。如果需要使用账号额度，可以按官方文档切换到 OAuth 端点或用环境变量配置 API key。 |
-| 智谱 Web Search | 使用 Coding Plan 的联网搜索 MCP，额度走套餐积分。服务器名为 `web-search`，`Authorization` 的 `Bearer` 密钥直接写在本地 `.pi/mcp.json`（该文件不入库，从 example 复制后填入）。先 `describeNamespace("mcp__web-search")` 查工具，再调用 `web_search_prime`，可用 `search_recency_filter` 和 `search_domain_filter` 收窄范围。密钥无法解析时 Pi 会拒绝连接该服务器。 |
-| Figma | 在 `/mcp` 里选择 `figma` 并授权。用一个你有权限的节点验证 `get_metadata`。素材工作流还依赖远程工具 `download_assets`。Figma 对客户端和账号有接入限制，以实际授权结果为准。 |
-| Chrome DevTools | 默认启用。连接后调用 `list_pages` 验证，不需要时在 `/mcp` 中停用。它启动独立的无头 Chrome，需要本机安装 Chrome。 |
+| Context7 | Use the standard remote endpoint. Have Codemode call `resolve_library_id` first, then call `query_docs` with the returned library ID. To draw on account quota, switch to the OAuth endpoint or configure an API key through environment variables as described in the official docs. |
+| Zhipu Web Search | The web search MCP that comes with the Coding Plan; quota counts against plan credits. The server name is `web-search`, and the `Authorization: Bearer` key goes directly into the local `.pi/mcp.json` (the file stays out of Git; copy it from the example and fill in the key). Call `describeNamespace("mcp__web-search")` to inspect the tools, then call `web_search_prime`; use `search_recency_filter` and `search_domain_filter` to narrow results. Pi refuses to connect to this server when the key cannot be resolved. |
+| Figma | Select `figma` in `/mcp` and authorize. Verify with `get_metadata` on a node you can access. Asset workflows also need the remote tool `download_assets`. Figma restricts clients and accounts, so the actual authorization result decides what works. |
+| Chrome DevTools | Enabled by default. Call `list_pages` after connecting to verify; disable it in `/mcp` if you do not need it. It starts its own headless Chrome, so Chrome must be installed locally. |
 
-Figma 使用官方远程 OAuth 端点，授权信息由 Pi 保存在本机。服务器连接后，可在 Codemode 用 `describeNamespace("mcp__context7")`、`describeNamespace("mcp__figma")` 或 `searchTools()` 查到工具和参数。Codemode 的 JavaScript 调用名会把连字符转换为下划线，例如 `tools.mcp__context7__resolve_library_id(...)`。
+Figma uses the official remote OAuth endpoint; Pi stores the authorization on your machine. Once a server is connected, Codemode can discover its tools with `describeNamespace("mcp__context7")`, `describeNamespace("mcp__figma")`, or `searchTools()`. Codemode turns hyphens into underscores in JavaScript call names, for example `tools.mcp__context7__resolve_library_id(...)`.
 
-Figma 素材转换所需的 `ffmpeg`、`ffprobe`、`svgo` 和 `kyz` 由 t-tools 的素材指南配置。详见 [Pi MCP 文档](https://github.com/earendil-works/pi/blob/v1.8.0/packages/coding-agent/docs/mcp.md)、[Context7 接入文档](https://context7.com/docs/resources/all-clients) 和 [Figma 远程接入文档](https://developers.figma.com/docs/figma-mcp-server/remote-server-installation/)。
+Asset conversion for Figma needs `ffmpeg`, `ffprobe`, `svgo`, and `kyz`; the t-tools asset guides handle their setup. See the [Pi MCP docs](https://github.com/earendil-works/pi/blob/v1.8.0/packages/coding-agent/docs/mcp.md), the [Context7 client setup docs](https://context7.com/docs/resources/all-clients), and the [Figma remote server docs](https://developers.figma.com/docs/figma-mcp-server/remote-server-installation/).
 
-## 运行工作流
+### Per-stage models
 
-在启用了 Codemode 的 Pi 会话里给出任务 ID 和开发目标。运行此命令会从当前 `t-tools` 源的 `protocols/task-phase-execution.md` 解析适用阶段与角色，并在实现阶段与 Demo 阶段验收后自动提交并推送到当前分支已经配置的上游。推送使用目标项目的本地 CI。
-
-```text
-/workflow csv-export 给报表列表增加 CSV 导出，沿用当前筛选条件
-```
-
-Pi 为立项、按需预研、PRD、技术设计、各交付阶段等创建独立上下文，通过 `.ai/` 中的产物交接。设计阶段会在门禁中确认本次适用的交付阶段顺序（如 `implementation -> web-demo`，或 `backend -> flutter -> flutter-demo`）。需要人工裁决时，在原 Pi 会话的选择菜单或文本框里回答。模块设计、验收和代码审查可以派发给另外的只读子会话。
-
-所有实现阶段完成实现、测试和独立验收后，统一依次运行 `t-simplify`、`t-review --fix` 和 `t-push`。如果验收后代码有变动，补跑受影响的验证并重新独立验收。远端确认提交后，按设计继续适用 Demo 阶段（如 `web-demo`、`flutter-demo`、`extension-demo`）。Demo 阶段完成独立验收后，跳过 `t-review`，只运行 `t-simplify`（若有代码变动则补跑重新独立验收）并自动执行 `t-push`。目标项目应在 Git 中忽略本地 `.ai/` 草稿和证据。正式 PRD 发布通过下方入口单独触发。
-
-运行 `/workflow csv-export --pause` 可暂停。取消、退出或遇到阻塞后，重新打开原 Pi 会话运行 `/workflow csv-export`，恢复待答问题或当前阶段。推送失败时保留 t-push 的恢复记录，重试使用同一次推送会话。
-
-### 按阶段选择模型
-
-不同阶段可以使用不同的模型。在目标项目的 `.agents/t-tools-source.json` 中与 `root` 并列写入 `models` 段：
+Stages can run on different models. Put a `models` section next to `root` in the target project's `.agents/t-tools-source.json`:
 
 ```json
 {
@@ -79,15 +96,25 @@ Pi 为立项、按需预研、PRD、技术设计、各交付阶段等创建独�
 }
 ```
 
-模型引用使用 Pi 的 `provider/id` 格式，必须带 provider 前缀，可追加 `:thinking` 指定思考等级（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`）。可用模型以 Pi 中已登录或已配置凭据的为准，用 `/model` 查看列表。未写 `:thinking` 时沿用当前会话的思考等级。
+Model references use Pi's `provider/id` format with a mandatory provider prefix; append `:thinking` to pick a thinking level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Available models are the ones with credentials in Pi; list them with `/model`. Without `:thinking`, the session's current thinking level applies.
 
-- `stages` 的键：`decision`、`research`、`prd`、`design`、`simplify`、`review`、`revalidate`、`push`，以及当前 t-tools 源协议里的交付阶段 id（如 `implementation`、`web-demo`）。
-- `roles` 的键：`design`（模块设计起草）、`accept`（独立验收）、`simplify-reviewer`、`review-finder`、`review-verifier`，对应各阶段派发的只读子会话。
-- 解析顺序：`roles` 中该角色的配置，其次所在阶段在 `stages` 中的配置，再次 `default`，都没有时继承当前 Pi 会话的模型。
+- `stages` keys: `decision`, `research`, `prd`, `design`, `simplify`, `review`, `revalidate`, `push`, plus the delivery stage ids from the current t-tools source's protocol (such as `implementation`, `pi`, `web-demo`).
+- `roles` keys: `design` (module design drafting), `accept` (independent acceptance), `simplify-reviewer`, `review-finder`, `review-verifier`, one per read-only subsession a stage dispatches.
+- Resolution order: the role's entry in `roles`, then the stage's entry in `stages`, then `default`; if none matches, the current Pi session's model is inherited.
 
-`/workflow` 启动或恢复时会校验键名和每个模型是否可用，不合法时报告具体错误且不启动任何阶段；状态栏会显示当前阶段实际使用的模型。即使 `root` 来自环境变量，`models` 仍从该文件读取。该文件按机器生效且已被 Git 忽略，由 `t-init` 写入；`t-init` 重跑只更新 `root` 与 `revision`，保留 `models` 段。
+`/workflow` validates key names and model availability when it starts or resumes a task: invalid input is reported with the specific error, and no stage starts. The status bar shows the model the current stage uses. Even when `root` comes from an environment variable, `models` is still read from this file. The file is per-machine and gitignored, and `t-init` writes it; rerunning `t-init` only updates `root` and `revision` and leaves `models` untouched.
 
-## 手动调用阶段
+## Workflow details
+
+Run `/workflow <task-id> <goal>` in a Pi session with Codemode enabled. The extension resolves the applicable stages and roles from `protocols/task-phase-execution.md` in the current t-tools source and, after acceptance in the implementation and demo stages, commits and pushes to the upstream configured for the current branch. Pushes run the target project's local CI.
+
+Pi creates an isolated context for each part: task setup, on-demand research, PRD, technical design, and each delivery stage, handing off through artifacts under `.ai/`. The design gate confirms the delivery stage order for this run, for example `implementation -> web-demo`, or `pi` alone for extension-package work. Questions that need a human decision are answered in the original Pi session. Module design, acceptance, and code review can be dispatched to separate read-only subsessions.
+
+After all implementation stages finish implementation, testing, and independent acceptance, the workflow runs `t-simplify`, `t-review --fix`, and `t-push` in order. If code changed after an acceptance and the original evidence no longer holds, the affected verification is re-run and the independent acceptance repeated. Once the remote confirms the push, the workflow continues with the applicable demo stages (such as `web-demo`). After a demo stage passes acceptance, `t-review` is skipped and only `t-simplify` and `t-push` run; if code changed, the regression and re-acceptance happen first. Target projects should ignore local `.ai/` drafts and evidence in Git. Formal PRD publishing is triggered separately through the entries in the next section.
+
+Pause an active task with `/workflow <task-id> --pause`. After cancelling, exiting, or hitting a blocker, reopen the original Pi session and run `/workflow <task-id>` to resume the pending question or the current stage. When a push fails, the t-push recovery record is kept, and the retry reuses the same push session.
+
+## Run a single skill manually
 
 ```text
 /t-tool
@@ -99,10 +126,8 @@ Pi 为立项、按需预研、PRD、技术设计、各交付阶段等创建独�
 /t-tool t-prd-publish sample-feature
 ```
 
-这些命令对应同一功能的各个阶段。按阶段检查输入、处理发现的问题，并保留 `.ai/` 中的工作流状态和验证证据。需要逐项审阅计划时，可选用 `t-task` 和 `t-run`。提交推送对应 `t-push`，需要先设置目标分支的远端跟踪。
+Each command runs one stage of the same workflow: it checks the stage's inputs, handles the problems it finds, and keeps the workflow state and verification evidence under `.ai/`. Use `t-task` and `t-run` when you want to review the plan item by item. Commits and pushes correspond to `t-push`, which requires the target branch's remote tracking to be set up. `/t-tool` without arguments lists the available skills.
 
-无参数的 `/t-tool` 会列出可用 skill。
+## Development
 
-## 开发
-
-本节面向修改本扩展的开发者。开发依赖锁定 Pi 1.8.0。类型检查、Pi RPC 与工作流测试、本地 CI 和包内容检查的命令、前置条件和清理边界统一维护在 [scripts/index.md](scripts/index.md)，执行检查前先读该索引。
+This section is for changes to the extension itself. Dev dependencies pin Pi 1.8.0. Commands, preconditions, and cleanup boundaries for type checking, the Pi RPC and workflow tests, local CI, and package content checks are maintained in [scripts/index.md](scripts/index.md); read that index before running any check.

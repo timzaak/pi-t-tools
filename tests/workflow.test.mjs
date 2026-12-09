@@ -17,11 +17,12 @@ const checkpoint = 'return await tools.workflow_checkpoint({outcome:"completed"}
 const generalProtocol = [
   "# Task Phase Execution Contract",
   "## Phases",
-  "`supported_phases` 为 `implementation`, `web-demo`。",
+  "`supported_phases` 为 `implementation`, `web-demo`, `pi`。默认顺序为 `implementation -> pi -> web-demo`，不适用项跳过。pi 没有 Demo 阶段，运行时冒烟证据由 pi 阶段的 dev/accept 记录。",
   "## Role Mapping",
   "| phase | dev | test（按需） | accept |",
   "| --- | --- | --- | --- |",
   "| implementation | project-dev | project-test | project-accept |",
+  "| pi | pi-dev | pi-test | pi-accept |",
   "| web-demo | web-demo-dev | 不适用 | web-demo-accept |",
 ].join("\n");
 
@@ -152,9 +153,14 @@ async function fixture(t, model, extraFiles = {}, options = {}) {
     "t-tools source/.claude-plugin/plugin.json": '{"name":"t-tools"}',
     "t-tools source/README.md": "# t-tools smoke fixture",
     "t-tools source/protocols/task-phase-execution.md": generalProtocol,
+    "t-tools source/protocols/agent-task-output-contract.md": JSON.stringify({
+      task_completion: { change_scope: { implementation: false, web_demo: false, pi: false } },
+    }),
     "t-tools source/agents/project-accept.md": "# Review implementation evidence",
+    "t-tools source/agents/pi-accept.md": "# Review pi evidence",
     "t-tools source/agents/web-demo-accept.md": "# Review demo evidence",
     "t-tools source/agents/project-design.md": "# Design only the selected module",
+    "t-tools source/agents/pi-design.md": "# Design pi module",
     "t-tools source/agents/simplify-reviewer.md": "# Review the specified cleanup angle",
     "t-tools source/agents/review-finder.md": "# Find correctness candidates",
     "t-tools source/agents/review-verifier.md": "# Verify the candidate batch",
@@ -168,7 +174,7 @@ async function fixture(t, model, extraFiles = {}, options = {}) {
       "    h = hashlib.sha256()",
       "    for name in sorted(p.relative_to(REPO_ROOT).as_posix() for p in REPO_ROOT.rglob('*') if p.is_file() and not any(part in {'.git', '.ai', '.pi', '.agents'} for part in p.relative_to(REPO_ROOT).parts)):",
       "        h.update(name.encode()); h.update(b'\\0'); h.update((REPO_ROOT / name).read_bytes()); h.update(b'\\0')",
-      "    return h.hexdigest()",
+      "    return 'sha256:' + h.hexdigest()",
       "if __name__ == '__main__':",
       "    parser = argparse.ArgumentParser()",
       "    parser.add_argument('--ci-session', required=True)",
@@ -696,7 +702,7 @@ test("a missing required MCP pauses the active stage", { timeout: 30_000 }, asyn
   assert.match(blocked.message, /paused at decision/);
 });
 
-test("real Pi rejects an unusable workflow model config before starting a stage", { timeout: 30_000 }, async (t) => {
+test("real Pi rejects an unusable workflow model config before starting a stage", { timeout: 60_000 }, async (t) => {
   const requests = [];
   const cases = [
     [{ models: { stages: { desgin: "fixture/workflow-test" } } }, /unknown stages desgin\. Valid: .*design.*implementation.*web-demo/],
@@ -718,12 +724,165 @@ test("real Pi rejects an unusable workflow model config before starting a stage"
   }
 });
 
+test("real Pi runs a pi-only delivery with project config overrides and rejects forbidden protocol overrides", { timeout: 90_000 }, async (t) => {
+  const stages = [];
+  const designRoles = [];
+  const acceptRoles = [];
+  let stageSawOverride = false;
+  let workerSawOverride = false;
+  const id = "pi-ext";
+  const project = await fixture(t, (request) => {
+    const { prompt, results } = stageTurn(request, id);
+    const qualityRole = /^# Agent Role: (simplify-reviewer|review-finder|review-verifier)/.exec(prompt)?.[1];
+    if (qualityRole) return qualitySubmit(request, qualityRole, prompt);
+    const designRole = /^# Agent Role: ([a-z-]+-design)/.exec(prompt)?.[1];
+    if (designRole) {
+      designRoles.push(designRole);
+      if (prompt.includes("docs/local-pi.md")) workerSawOverride = true;
+      return toolCall(request, "workflow_submit", {
+        document: "# Pi module design",
+        task_completion: { status: "success", summary: "Designed pi module" },
+        design_result: {
+          doc_path: `.ai/design/${id}/pi.md`, decisions_applied: [], needs_user_answer: [],
+          contract_summary: [], contract_dependencies: [],
+          self_check: { template_complete: true, paths_verified: true, unresolved_placeholders: 0 },
+        },
+      });
+    }
+    const acceptRole = /^# Agent Role: ([a-z-]+-accept)/.exec(prompt)?.[1];
+    if (acceptRole) {
+      acceptRoles.push(acceptRole);
+      assert.match(prompt, /docs\/local-pi\.md/);
+      return toolCall(request, "workflow_submit", {
+        report: `# Accepted by ${acceptRole}`,
+        task_completion: {
+          summary: `Accepted by ${acceptRole}`, status: "success", acceptance_result: "ACCEPTED",
+          gates: [{ name: "Pi Checks", result: "passed", evidence: [".ai/check.log"] }],
+          findings: [], pending_verification: [],
+        },
+      });
+    }
+    const stage = /stage ([a-z-]+)\./.exec(prompt)?.[1];
+    assert.ok(stage, prompt);
+    if (!results.length) stages.push(stage);
+    if (stage === "pi" && prompt.includes("docs/local-pi.md")) stageSawOverride = true;
+    const last = results.at(-1) ?? "";
+    if (last.includes("Gate passed") || last.includes("Script failed") || last.includes("Workflow paused")) return { content: "Done." };
+
+    let script;
+    switch (stage) {
+      case "decision":
+        script = codeWrite(`.ai/decision/${id}.md`, "- **结论**: Proceed") +
+          codeWrite(`.ai/decision-log/${id}.md`, "Confirmed") + checkpoint;
+        break;
+      case "prd":
+        script = codeWrite(`.ai/prd/core/${id}.md`, "# Pi PRD") + checkpoint;
+        break;
+      case "design":
+        if (!results.length) {
+          script = 'return await tools.workflow_agent({kind:"design",module:"pi",handoff:"Draft pi design."});';
+        } else {
+          script = codeWrite(`.ai/design/${id}/pi.md`, "# Pi module design") +
+            codeWrite(`.ai/design/${id}.md`, "Design complete") +
+            'return await tools.workflow_checkpoint({outcome:"completed", phases:["pi"]});';
+        }
+        break;
+      case "pi":
+        if (!results.length) {
+          script = codeWrite("extensions/feature.ts", "export default function () {}\n") +
+            codeWrite(".ai/check.log", "pi checks passed") +
+            'return await tools.workflow_agent({kind:"accept",handoff:"Accept pi."});';
+        } else {
+          const report = last.match(/\.ai\/quality\/[\w.-]+\.md/)?.[0];
+          assert.ok(report, last);
+          assert.match(last, /"pi":false/);
+          const state = {
+            feature: id, current_phase: null, active_phases: ["pi"],
+            sources: { design: { documents: [`.ai/design/${id}.md`] } },
+            phases: { pi: { status: "completed", tasks: {
+              dev: { status: "completed", evidence: [".ai/check.log"] },
+              accept: { status: "completed", evidence: [report] },
+            } } },
+          };
+          script = codeWrite(`.ai/super-run/${id}/.state.json`, JSON.stringify(state)) + checkpoint;
+        }
+        break;
+      case "simplify":
+        if (!results.length) {
+          script = 'return await tools.workflow_review_agents({tasks:[{role:"simplify-reviewer",handoff:"Cleanup"}]});';
+        } else {
+          const report = ".ai/quality/simplify-20261208-120000.md";
+          script = codeWrite(report, "## 结论\nClean") +
+            `return await tools.workflow_checkpoint({outcome:"completed", report:${JSON.stringify(report)}});`;
+        }
+        break;
+      case "review":
+        if (!results.length) {
+          script = 'return await tools.workflow_review_agents({tasks:[{role:"review-finder",handoff:"Check"}]});';
+        } else if (results.length === 1) {
+          script = 'return await tools.workflow_review_agents({tasks:[{role:"review-verifier",handoff:"Verify"}]});';
+        } else {
+          const report = ".ai/quality/review-20261208-120000.md";
+          script = codeWrite(report, "## 结论\nClean\n\n## Fixes（仅 --fix）\n") +
+            `return await tools.workflow_checkpoint({outcome:"completed", report:${JSON.stringify(report)}});`;
+        }
+        break;
+      case "push":
+        script = !results.length ? 'return await tools.workflow_push({message:"feat: deliver pi extension"});' : checkpoint;
+        break;
+      default:
+        throw new Error(`Unexpected stage: ${stage}`);
+    }
+    return toolCall(request, "codemode", { code: script });
+  }, {
+    "t-tools source/guides/pi/index.md": "# Source pi guide",
+    "project/docs/local-pi.md": "# Local pi guide override",
+    "project/.agents/t-tools.json": JSON.stringify({
+      $schema_version: 1,
+      domains: ["core", "pi"],
+      guides: { pi: [{ path: "source:guides/pi/index.md", when: "before pi work" }] },
+      protocols: {},
+      custom: { guides: { overrides: { "source:guides/pi/index.md": "local:docs/local-pi.md" } } },
+    }),
+  });
+
+  const client = project.open("pi-only");
+  client.send({ type: "prompt", message: `/workflow ${id} Deliver a pi extension` });
+  await client.next(notice("passed local acceptance"));
+  assert.deepEqual(designRoles, ["pi-design"]);
+  assert.deepEqual(acceptRoles, ["pi-accept"]);
+  assert.deepEqual(stages, ["decision", "prd", "design", "pi", "simplify", "review", "push"]);
+  assert.equal(stageSawOverride, true);
+  assert.equal(workerSawOverride, true);
+  await client.close();
+
+  const requests = [];
+  const bad = await fixture(t, (request) => {
+    requests.push(request);
+    return { content: "Unexpected" };
+  }, {
+    "project/docs/local.md": "# local",
+    "project/.agents/t-tools.json": JSON.stringify({
+      $schema_version: 1,
+      domains: ["core"],
+      guides: {},
+      protocols: {},
+      custom: { protocols: { overrides: { "source:protocols/runtime-boundaries.md": "local:docs/local.md" } } },
+    }),
+  });
+  const badClient = bad.open("bad-config");
+  badClient.send({ type: "prompt", message: "/workflow badcfg Add a change" });
+  const err = await badClient.next(notice("Workflow:"));
+  assert.match(err.message, /custom\.protocols\.overrides is forbidden/);
+  assert.equal(requests.length, 0);
+});
+
 test("loadPhaseCatalog and validateActivePhases parse general and multi-stack protocols", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "pi-phase-catalog-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await mkdir(join(dir, "protocols"), { recursive: true });
   await mkdir(join(dir, "agents"), { recursive: true });
-  for (const role of ["project-accept", "web-demo-accept", "backend-accept", "frontend-accept", "extension-accept",
+  for (const role of ["project-accept", "pi-accept", "web-demo-accept", "backend-accept", "frontend-accept", "extension-accept",
     "miniapp-accept", "flutter-accept", "shopify-accept", "extension-demo-accept", "flutter-demo-accept",
     "a-accept", "b-accept", "showcase-accept"]) {
     await writeFile(join(dir, "agents", `${role}.md`), `# ${role}`);
@@ -731,10 +890,10 @@ test("loadPhaseCatalog and validateActivePhases parse general and multi-stack pr
 
   await writeFile(join(dir, "protocols/task-phase-execution.md"), generalProtocol);
   const general = await loadPhaseCatalog(dir);
-  assert.deepEqual(general.supported, ["implementation", "web-demo"]);
-  assert.deepEqual(general.implementation, ["implementation"]);
+  assert.deepEqual(general.supported, ["implementation", "web-demo", "pi"]);
+  assert.deepEqual(general.implementation, ["implementation", "pi"]);
   assert.deepEqual(general.demo, ["web-demo"]);
-  assert.deepEqual(general.acceptRoles, { implementation: "project-accept", "web-demo": "web-demo-accept" });
+  assert.deepEqual(general.acceptRoles, { implementation: "project-accept", pi: "pi-accept", "web-demo": "web-demo-accept" });
 
   await writeFile(join(dir, "protocols/task-phase-execution.md"), multiStackProtocol);
   const multi = await loadPhaseCatalog(dir);
@@ -837,6 +996,7 @@ test("the implementation gate can close without Demo and rejects altered review 
   for (const path of [state, join(cwd, report), protocol]) await mkdir(dirname(path), { recursive: true });
   await mkdir(join(cwd, "agents"), { recursive: true });
   await writeFile(join(cwd, "agents/project-accept.md"), "# accept");
+  await writeFile(join(cwd, "agents/pi-accept.md"), "# accept");
   await writeFile(join(cwd, "agents/web-demo-accept.md"), "# accept");
   await writeFile(protocol, generalProtocol);
   await writeFile(join(cwd, report), "Independent review");
@@ -871,6 +1031,8 @@ test("the review gate accepts an empty Fixes section but rejects missing or pend
   };
 
   await write("## 结论\nReview complete\n\n## Fixes\n");
+  await checkQualityReport(run, "review", report, since);
+  await write("## 结论\nReview complete\n\n## Fixes（仅 --fix）\n");
   await checkQualityReport(run, "review", report, since);
   await write("## 结论\nReview complete\n\n## Fixes\n- R1 | app.txt:1 | pending | Needs another check\n");
   await assert.rejects(checkQualityReport(run, "review", report, since), /unresolved fixes/);

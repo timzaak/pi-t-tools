@@ -1,6 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
+import { loadProjectConfig } from "./project-config.ts";
 import { hasSkill, resolveSource, skillPrompt } from "./t-tools-source.ts";
 import { message, registerWorkflow } from "./workflow.ts";
 
@@ -33,7 +34,11 @@ export default function tTool(pi: ExtensionAPI) {
         }
 
         const skillArgs = input.slice(name.length).trimStart();
-        pi.sendUserMessage(skillPrompt(root, name, skillArgs), { deliverAs: "followUp" });
+        // t-init is the repair/setup entry for .agents/t-tools.json, so do not block it on invalid config.
+        const projectConfig = name === "t-init"
+          ? await loadProjectConfig(ctx.cwd, root).catch(() => undefined)
+          : await loadProjectConfig(ctx.cwd, root);
+        pi.sendUserMessage(skillPrompt(root, name, skillArgs, projectConfig), { deliverAs: "followUp" });
       } catch (error) {
         ctx.ui.notify(`t-tools: ${message(error)}`, "error");
       }

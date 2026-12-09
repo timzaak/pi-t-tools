@@ -4,6 +4,9 @@
   "private": true,
   "description": "Run t-tools development workflows from Pi",
   "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "keywords": ["pi-package"],
   "files": ["extensions/"],
   "pi": {
@@ -11,6 +14,7 @@
   },
   "scripts": {
     "type-check": "tsc --noEmit",
+    "smoke:pi": "node scripts/pi-smoke.mjs",
     "test": "node --test",
     "check": "npm run type-check && npm test"
   },

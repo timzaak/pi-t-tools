@@ -2,6 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { Type } from "typebox";
+import { loadProjectConfig, type ProjectConfig, type ProjectConfigFilter } from "./project-config.ts";
 import { hasSkill, isFile, resolveSource, skillPrompt, toPosix } from "./t-tools-source.ts";
 import { draftModule, qualityRole, qualityRoles, reviewChanges, reviewPhase, type PendingVerification, type ReviewReceipt } from "./workflow-agent.ts";
 import { formatSelection, readModelConfig, selectModel, validateModelConfig, type ModelConfig } from "./workflow-models.ts";
@@ -127,7 +128,28 @@ async function ask(ctx: ExtensionContext, pending: Question, signal?: AbortSigna
   return (await ctx.ui.input(pending.question, undefined, dialog))?.trim() || undefined;
 }
 
-function stagePrompt(run: Run, catalog: PhaseCatalog) {
+function stageConfigFilter(stage: Stage, targetPhase?: Phase): ProjectConfigFilter {
+  switch (stage) {
+    case "decision":
+    case "research":
+      return { guideTopics: ["core", "product"], protocolStages: ["core"] };
+    case "prd":
+      return { guideTopics: ["core", "product"], protocolStages: ["core", "product"] };
+    case "design":
+      return {};
+    case "simplify":
+    case "review":
+      return { guideTopics: ["core"], protocolStages: ["core", "quality"] };
+    case "push":
+      return { guideTopics: ["core"], protocolStages: ["core", "pi", "quality"] };
+    default: {
+      const phase = targetPhase ?? stage;
+      return { guideTopics: ["core", phase], protocolStages: ["core", "execution", phase] };
+    }
+  }
+}
+
+function stagePrompt(run: Run, catalog: PhaseCatalog, projectConfig?: ProjectConfig) {
   const skill = stageSkill(run.stage, catalog)!;
   const targetPhase = targetPhaseOf(run, catalog);
   const args = skill === "t-super-run" ? `${run.id} --phase ${targetPhase}`
@@ -135,7 +157,7 @@ function stagePrompt(run: Run, catalog: PhaseCatalog) {
   const readme = toPosix(join(run.source, "README.md"));
   const answers = run.answers ?? (run.lastAnswer ? [run.lastAnswer] : []);
   return [
-    skillPrompt(run.source, skill, args),
+    skillPrompt(run.source, skill, args, projectConfig, stageConfigFilter(run.stage, targetPhase)),
     `Workflow ${run.id}, stage ${run.stage}. User goal: ${JSON.stringify(run.goal)}.`,
     `Read the t-tools workflow in ${JSON.stringify(readme)} and the project's on-disk .ai artifacts for this task. This session is fresh. Work only on this stage and recover any existing work from disk.`,
     stageGuide(run, catalog, targetPhase),
@@ -175,7 +197,9 @@ export function registerWorkflow(pi: ExtensionAPI) {
     save(run, { status: "running", pending: undefined, lastAnswer: decision, answers: [...earlier, decision] });
   }
 
-  async function runWorkflow(run: Run, ctx: ExtensionContext, signal: AbortSignal, config: ModelConfig, catalog: PhaseCatalog) {
+  async function runWorkflow(
+    run: Run, ctx: ExtensionContext, signal: AbortSignal, config: ModelConfig, catalog: PhaseCatalog, projectConfig?: ProjectConfig,
+  ) {
     if (run.pending) {
       const pending = run.pending;
       const answer = await ask(ctx, pending, signal);
@@ -281,7 +305,8 @@ export function registerWorkflow(pi: ExtensionAPI) {
             if (kind === "design") {
               if (stage !== "design" || !module) throw new Error("Provide a module ID during design.");
               const result = await draftModule(
-                ctx, selectModel(ctx, config, stage, "design") ?? selection, run.source, run.id, module, handoff, toolSignal ?? signal,
+                ctx, selectModel(ctx, config, stage, "design") ?? selection, run.source, run.id, module, handoff,
+                projectConfig, toolSignal ?? signal,
               );
               return { content: [{ type: "text", text: JSON.stringify(result) }], details: null };
             }
@@ -296,7 +321,7 @@ export function registerWorkflow(pi: ExtensionAPI) {
             const before = await worktreeFingerprint(pi, run, toolSignal ?? signal);
             const { receipt, output } = await reviewPhase(
               ctx, selectModel(ctx, config, stage, "accept") ?? selection, run.source, run.id, targetPhase, role, handoff,
-              upstreamPending, catalog.changeScope, toolSignal ?? signal,
+              upstreamPending, catalog.changeScope, projectConfig, toolSignal ?? signal,
             );
             if (await worktreeFingerprint(pi, run, toolSignal ?? signal) !== before) {
               throw new Error("The worktree changed during independent acceptance. Review the current evidence again.");
@@ -320,7 +345,7 @@ export function registerWorkflow(pi: ExtensionAPI) {
             const allowed = stage === "simplify" ? ["simplify-reviewer"] : ["review-finder", "review-verifier"];
             if (tasks.some((task) => !allowed.includes(task.role))) throw new Error("Use the review roles for the active skill.");
             const results = await Promise.allSettled(tasks.map(({ role, handoff }) =>
-              reviewChanges(ctx, selectModel(ctx, config, stage, role) ?? selection, run.source, role, handoff, toolSignal ?? signal)));
+              reviewChanges(ctx, selectModel(ctx, config, stage, role) ?? selection, run.source, role, handoff, projectConfig, toolSignal ?? signal)));
             const output = results.map((result) => result.status === "fulfilled"
               ? { result: result.value } : { error: message(result.reason) });
             return { content: [{ type: "text", text: JSON.stringify(output) }], details: output };
@@ -397,7 +422,7 @@ export function registerWorkflow(pi: ExtensionAPI) {
             };
           },
         });
-      }, stagePrompt(run, catalog), selection, signal);
+      }, stagePrompt(run, catalog, projectConfig), selection, signal);
 
       if (run.status !== "running") return;
       let next: Stage | undefined;
@@ -536,6 +561,7 @@ export function registerWorkflow(pi: ExtensionAPI) {
         if (collisions.length) throw new Error(`Delivery phases collide with builtin stages: ${collisions.join(", ")}.`);
         const config = readModelConfig(models);
         validateModelConfig(ctx, config, [...Object.keys(builtinSkills), ...catalog.supported], ["design", "accept", ...qualityRoles]);
+        const projectConfig = await loadProjectConfig(ctx.cwd, source);
         if (saved && (saved.cwd !== ctx.cwd || saved.source !== source || !stageSkill(saved.stage, catalog))) {
           throw new Error("The saved workflow refers to a different project, source or stage.");
         }
@@ -578,7 +604,7 @@ export function registerWorkflow(pi: ExtensionAPI) {
               }
             });
           }
-          await runWorkflow(run, ctx, controller.signal, config, catalog);
+          await runWorkflow(run, ctx, controller.signal, config, catalog, projectConfig);
         }).catch((error: unknown) => {
           if (run.status !== "waiting") save(run, {
             status: "paused", reason: controller.signal.aborted ? "The stage was interrupted." : message(error),

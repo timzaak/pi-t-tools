@@ -55,7 +55,7 @@ From the target project's root, run `pi install <absolute path to this package> 
 
 ### Configure the t-tools source
 
-Start Pi from the target project's root. The extension looks for the source in this order: `CLAUDE_PLUGIN_ROOT`, `T_TOOLS_ROOT`, then `.agents/t-tools-source.json` in the target project root. On a new machine, set `T_TOOLS_ROOT` to the absolute path of your t-tools checkout, or run `t-init` to record the local path. The file's `models` section assigns models to workflow stages; see [Per-stage models](#per-stage-models).
+Start Pi from the target project's root. The extension looks for the source in this order: `CLAUDE_PLUGIN_ROOT`, `T_TOOLS_ROOT`, then `.agents/t-tools-source.json` in the target project root. On a new machine, set `T_TOOLS_ROOT` to the absolute path of your t-tools checkout, or run `t-init` to write `.agents/t-tools.json` (team-shared guide/protocol mapping committed to Git, supporting `custom.guides.overrides`, `custom.guides.append`, and `custom.protocols.append`) and `.agents/t-tools-source.json` (machine-local source root, gitignored). When `.agents/t-tools.json` is present, `/t-tool` and `/workflow` validate it against `protocols/project-routing-contract.md` (rejecting forbidden `custom.protocols.overrides` or missing targets) and inject its resolved mapping and local overrides into skill, stage, and read-only worker prompts; without it, they fall back to `${CLAUDE_PLUGIN_ROOT}` defaults. The `.agents/t-tools-source.json` file's `models` section assigns models to workflow stages; see [Per-stage models](#per-stage-models).
 
 ### MCP setup
 
@@ -130,4 +130,4 @@ Each command runs one stage of the same workflow: it checks the stage's inputs, 
 
 ## Development
 
-This section is for changes to the extension itself. Dev dependencies pin Pi 1.8.0. Commands, preconditions, and cleanup boundaries for type checking, the Pi RPC and workflow tests, local CI, and package content checks are maintained in [scripts/index.md](scripts/index.md); read that index before running any check.
+This section is for changes to the extension itself. Dev dependencies pin Pi 1.8.0. Commands, preconditions, and cleanup boundaries for type checking, isolated load smoke (`npm run smoke:pi`), the Pi RPC and workflow tests, local CI, project mapping validation, and package content checks are maintained in [scripts/index.md](scripts/index.md); read that index before running any check.

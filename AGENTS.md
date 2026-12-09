@@ -5,8 +5,8 @@
 ## 项目入口
 
 - 启动、命令用法和 MCP 配置见 [README.md](README.md)。
-- 执行检查前读 [scripts/index.md](scripts/index.md)。测试命令及运行条件统一在该索引维护。
-- 查阅 t-tools 工程规范时，从 [.agents/guides/index.md](.agents/guides/index.md) 进入当前源码对应的指南。
+- 执行检查前读 [scripts/index.md](scripts/index.md)。测试命令、加载诊断及运行条件统一在该索引维护。
+- 项目适用的 t-tools 工程指南与协议映射见 [.agents/t-tools.json](.agents/t-tools.json)（不复制插件正文；本机源路径与 `models` 配置在 gitignored 的 `.agents/t-tools-source.json` 或环境变量中解析）。
 
 ## 开发准则
 
@@ -19,7 +19,7 @@
 
 ## Pi 扩展与工作流约束
 
-- `/t-tool` 用于执行单个 skill，`/workflow` 用于推进已授权的阶段。一次工作流的 skill、阶段协议、角色规范和校验脚本都从同一份 t-tools 源解析。
+- `/t-tool` 用于执行单个 skill，`/workflow` 用于推进已授权的阶段。一次工作流的 skill、阶段协议、角色规范和校验脚本都从同一份 t-tools 源解析；目标项目存在 `.agents/t-tools.json` 时按 `protocols/project-routing-contract.md` 校验并注入适用指南、协议与本地覆写/追加（`custom.protocols.overrides` 禁止）。
 - 用项目已有配置和 Codemode 发现 MCP 工具。所需能力不可用时，保留阶段状态并指出缺少的能力。
 - 推进阶段以 t-tools 的实际产物和证据为准。各阶段使用独立 Pi 上下文，通过磁盘产物交接。需要人工裁决时保留待答状态。推进位置和问题随原 Pi 会话恢复，项目阶段状态仍由 t-tools 管理。
 - 阶段会话与只读子会话的模型从目标项目 `.agents/t-tools-source.json` 的 `models` 段解析，引用格式为 `provider/id[:thinking]`，顺序为角色、所在阶段、`default`，均未配置时继承当前 Pi 会话的模型。`/workflow` 启动时校验键名与模型可用性，不合法则不启动。

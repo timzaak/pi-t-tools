@@ -1,9 +1,12 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { parseJson, section } from "./t-tools-source.ts";
+import { parseJson } from "./t-tools-source.ts";
 
 type Project = { cwd: string; source: string };
+// Real t-tools scripts/push.py emits "sha256:<64 hex>"; accept bare 64-hex for older checkouts.
+const fingerprintPattern = /^(?:sha256:)?[a-f0-9]{64}$/;
+const fixesHeadingPattern = /^##\s+Fixes(?:\s*[（(][^）)\r\n]*[）)])?\s*$/im;
 
 async function git(pi: ExtensionAPI, cwd: string, args: string[], signal?: AbortSignal) {
   const result = await pi.exec("git", args, { cwd, signal, timeout: 15_000 });
@@ -23,7 +26,7 @@ export async function worktreeFingerprint(pi: ExtensionAPI, run: Project, signal
     cwd: run.cwd, signal, timeout: 120_000, maxBuffer: 64_000,
   });
   const fingerprint = result.stdout.trim();
-  if (result.code !== 0 || !/^[a-f0-9]{64}$/.test(fingerprint)) {
+  if (result.code !== 0 || !fingerprintPattern.test(fingerprint)) {
     throw new Error(`Unable to fingerprint t-push inputs. ${(result.stderr || result.stdout).trim().slice(0, 1400)}`);
   }
   return fingerprint;
@@ -42,9 +45,12 @@ export async function checkQualityReport(
   const content = await readFile(path, { encoding: "utf8", signal });
   if (!/^## (?:结论|Conclusion)\s*$/im.test(content)) throw new Error(`The ${stage} report has no conclusion.`);
   if (stage === "review") {
-    const fixes = section(content, "Fixes");
+    const match = fixesHeadingPattern.exec(content);
+    const rest = match ? content.slice(match.index + match[0].length) : "";
+    const next = /^##\s+/m.exec(rest);
+    const fixes = next ? rest.slice(0, next.index) : rest;
     // An empty Fixes section is the contract's "nothing to fix" output; only a missing heading fails.
-    if (!/^##\s+Fixes\s*$/im.test(content) || /\|\s*`?(?:pending|blocked)`?\s*\|/i.test(fixes)) {
+    if (!match || /\|\s*`?(?:pending|blocked)`?\s*\|/i.test(fixes)) {
       throw new Error("Correctness review still has unresolved fixes or is missing the Fixes section.");
     }
   }
@@ -80,7 +86,7 @@ export async function pushRecoveryFingerprint(pi: ExtensionAPI, run: Project, se
   });
   if (content === undefined) return;
   const record = parseJson(content, "The t-push recovery record");
-  if (!/^[a-f0-9]{64}$/.test(record?.fingerprint)) throw new Error("The t-push recovery record has no valid fingerprint.");
+  if (!fingerprintPattern.test(record?.fingerprint)) throw new Error("The t-push recovery record has no valid fingerprint.");
   return record.fingerprint as string;
 }
 

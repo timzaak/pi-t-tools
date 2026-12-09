@@ -6,6 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Type, type Static, type TSchema } from "typebox";
+import { formatProjectConfigPrompt, type ProjectConfig, type ProjectConfigFilter } from "./project-config.ts";
 import { isFile, slugPattern, toPosix } from "./t-tools-source.ts";
 import type { Selection } from "./workflow-models.ts";
 import { Value } from "typebox/value";
@@ -67,7 +68,8 @@ export type ReviewReceipt = {
 };
 
 async function runWorker<S extends TSchema>(
-  ctx: ExtensionContext, selection: Selection, source: string, role: string, instructions: string, schema: S, signal?: AbortSignal,
+  ctx: ExtensionContext, selection: Selection, source: string, role: string, instructions: string, schema: S,
+  projectConfig?: ProjectConfig, filter?: ProjectConfigFilter, signal?: AbortSignal,
 ): Promise<Static<S>> {
   if (!selection.model) throw new Error("Select a configured Pi model before delegating a workflow role.");
   if (!slugPattern.test(role)) throw new Error(`Invalid workflow role name: ${role}.`);
@@ -102,6 +104,7 @@ async function runWorker<S extends TSchema>(
     await session.prompt([
       `# Agent Role: ${role}\n${roleText}`,
       `Resolve \${CLAUDE_PLUGIN_ROOT} to ${JSON.stringify(toPosix(source))}. Read the role's referenced protocols and project AGENTS.md as applicable.`,
+      ...(projectConfig ? [formatProjectConfigPrompt(projectConfig, filter)] : []),
       "This is an independent read-only session. Do not read workflow state files or change any files. Finish by calling workflow_submit with the structured result.",
       instructions,
     ].join("\n\n"));
@@ -132,7 +135,8 @@ async function runWorker<S extends TSchema>(
 }
 
 export async function draftModule(
-  ctx: ExtensionContext, selection: Selection, source: string, feature: string, module: string, handoff: string, signal?: AbortSignal,
+  ctx: ExtensionContext, selection: Selection, source: string, feature: string, module: string, handoff: string,
+  projectConfig?: ProjectConfig, signal?: AbortSignal,
 ) {
   const output = `.ai/design/${feature}/${module}.md`;
   const moduleRole = `${module}-design`;
@@ -141,7 +145,7 @@ export async function draftModule(
     `Design only module ${JSON.stringify(module)}. Its output path is ${JSON.stringify(output)}.`,
     "Return task_completion and design_result per the design contract. On success return the full Markdown as document for the main session to validate and write.",
     `Handoff:\n${handoff}`,
-  ].join("\n\n"), designOutput, signal);
+  ].join("\n\n"), designOutput, projectConfig, { guideTopics: ["core", module], protocolStages: ["core", "design", module] }, signal);
   if (result.design_result.doc_path !== output) {
     throw new Error("The module designer returned an invalid result or target path.");
   }
@@ -157,14 +161,15 @@ export async function draftModule(
 
 export async function reviewPhase(
   ctx: ExtensionContext, selection: Selection, source: string, feature: string, phase: string, role: string,
-  handoff: string, upstreamPending: PendingVerification, changeScope: Record<string, false>, signal?: AbortSignal,
+  handoff: string, upstreamPending: PendingVerification, changeScope: Record<string, false>,
+  projectConfig?: ProjectConfig, signal?: AbortSignal,
 ) {
   const result = await runWorker(ctx, selection, source, role, [
     `Review ${JSON.stringify(feature)} phase ${phase} under the acceptance and verification-evidence contracts. Independently check the raw logs, coverage, and applicability. Reuse valid dev/test run evidence when the contract permits. Require a new execution only for missing or invalid evidence, or a requirement for an independent rerun. Mark a missing required check unverified and explain what the caller needs to run.`,
     "Return task_completion per the acceptance contract plus a Markdown string report. Omit report_path; the extension will save the report unchanged.",
     ...(upstreamPending.length ? [`Upstream scenarios to close: ${JSON.stringify(upstreamPending)}.`] : []),
     `Handoff:\n${handoff}`,
-  ].join("\n\n"), reviewOutput, signal);
+  ].join("\n\n"), reviewOutput, projectConfig, { guideTopics: ["core", phase], protocolStages: ["core", "execution", phase] }, signal);
   if (!result.report.trim()) {
     throw new Error("The verifier returned an incomplete acceptance report.");
   }
@@ -208,7 +213,7 @@ export async function reviewPhase(
 const location = { file: string, line: Type.Union([Type.Integer({ minimum: 1 }), string]), summary: string };
 const qualityOutput = {
   "simplify-reviewer": Type.Object({
-    angle: string, findings: Type.Array(Type.Object({ ...location, cost: string, fix_hint: string })),
+    angle: string, findings: Type.Array(Type.Object({ ...location, cost: string, fix_hint: Type.Optional(string) })),
   }),
   "review-finder": Type.Object({
     angle: string, candidates: Type.Array(Type.Object({ ...location, failure_scenario: string })),
@@ -230,9 +235,10 @@ export const qualityRole = Type.Union([
 export const qualityRoles = Object.keys(qualityOutput);
 
 export function reviewChanges(
-  ctx: ExtensionContext, selection: Selection, source: string, role: Static<typeof qualityRole>, handoff: string, signal?: AbortSignal,
+  ctx: ExtensionContext, selection: Selection, source: string, role: Static<typeof qualityRole>, handoff: string,
+  projectConfig?: ProjectConfig, signal?: AbortSignal,
 ) {
   return runWorker(ctx, selection, source, role,
     `Use the supplied diff, source paths and instructions to complete only the assigned review. Return your result through workflow_submit.\n\nHandoff:\n${handoff}`,
-    qualityOutput[role], signal);
+    qualityOutput[role], projectConfig, { guideTopics: ["core"], protocolStages: ["core", "quality"] }, signal);
 }

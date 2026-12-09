@@ -55,7 +55,7 @@ npm exec -- pi --approve
 
 ### 配置 t-tools 源
 
-从目标项目的根目录启动 Pi。扩展按 `CLAUDE_PLUGIN_ROOT`、`T_TOOLS_ROOT`、目标项目根目录的 `.agents/t-tools-source.json` 顺序查找源码。新机器可把 `T_TOOLS_ROOT` 设为本机 t-tools checkout 的绝对路径，也可以用 `t-init` 记录本机路径。该文件的 `models` 段可为工作流各阶段指定模型，见[按阶段选择模型](#按阶段选择模型)。
+从目标项目的根目录启动 Pi。扩展按 `CLAUDE_PLUGIN_ROOT`、`T_TOOLS_ROOT`、目标项目根目录的 `.agents/t-tools-source.json` 顺序查找源码。新机器可把 `T_TOOLS_ROOT` 设为本机 t-tools checkout 的绝对路径，也可以用 `t-init` 生成 `.agents/t-tools.json`（提交进 Git 的团队共享 guides/protocols 映射配置，支持 `custom.guides.overrides`、`custom.guides.append` 与 `custom.protocols.append`）和 `.agents/t-tools-source.json`（本机源码路径，已 gitignore）。目标项目存在 `.agents/t-tools.json` 时，`/t-tool` 与 `/workflow` 会按 `protocols/project-routing-contract.md` 校验配置（拒绝禁止的 `custom.protocols.overrides` 或缺失路径）并把解析后的映射和本地覆写注入 skill、阶段和只读子会话提示词；文件不存在时平滑回退到 `${CLAUDE_PLUGIN_ROOT}` 默认引用。`.agents/t-tools-source.json` 的 `models` 段可为工作流各阶段指定模型，见[按阶段选择模型](#按阶段选择模型)。
 
 ### MCP 接入
 
@@ -132,4 +132,4 @@ Pi 为立项、按需预研、PRD、技术设计、各交付阶段创建独立�
 
 ## 开发
 
-本节面向修改本扩展的开发者。开发依赖锁定 Pi 1.8.0。类型检查、Pi RPC 与工作流测试、本地 CI 和包内容检查的命令、前置条件和清理边界统一维护在 [scripts/index.md](scripts/index.md)，执行检查前先读该索引。
+本节面向修改本扩展的开发者。开发依赖锁定 Pi 1.8.0。类型检查、隔离加载诊断（`npm run smoke:pi`）、Pi RPC 与工作流测试、本地 CI、项目映射校验和包内容检查的命令、前置条件和清理边界统一维护在 [scripts/index.md](scripts/index.md)，执行检查前先读该索引。

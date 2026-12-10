@@ -204,13 +204,17 @@ export async function checkDeliveryPhase(
   return { activePhases, next };
 }
 
+function verdictOf(decision: string): string | undefined {
+  return /^\s*-\s*\*\*(?:结论|Verdict)\*\*[:：][ \t]*`?([^\r\n`]+)`?\s*$/im.exec(decision)?.[1]?.trim();
+}
+
 export async function nextStage(
   pi: ExtensionAPI, run: GateInput, catalog?: PhaseCatalog, signal?: AbortSignal,
 ): Promise<Stage | undefined> {
   switch (run.stage) {
     case "decision": {
       const decision = await readFile(join(run.cwd, ".ai", "decision", `${run.id}.md`), { encoding: "utf8", signal });
-      const verdict = /^\s*-\s*\*\*(?:结论|Verdict)\*\*[:：][ \t]*`?([^\r\n`]+)`?\s*$/im.exec(decision)?.[1]?.trim();
+      const verdict = verdictOf(decision);
       if (verdict === "Research First" && !run.researched) return "research";
       if (verdict !== "Proceed") throw new Error(`Decision Brief verdict: ${verdict || "missing"}. Continue after a Proceed verdict.`);
       if (!await isFile(join(run.cwd, ".ai", "decision-log", `${run.id}.md`))) {
@@ -224,20 +228,7 @@ export async function nextStage(
       return "decision";
     }
     case "prd": {
-      const prdRoot = join(run.cwd, ".ai", "prd");
-      let entries: Dirent[];
-      try {
-        entries = await readdir(prdRoot, { withFileTypes: true });
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        entries = [];
-      }
-      const drafts: string[] = [];
-      for (const entry of entries) {
-        if (entry.isDirectory() && await isFile(join(prdRoot, entry.name, `${run.id}.md`))) {
-          drafts.push(`.ai/prd/${entry.name}/${run.id}.md`);
-        }
-      }
+      const drafts = await prdDraftPaths(run.cwd, run.id);
       if (drafts.length !== 1) throw new Error("Expected one draft PRD for this task.");
       await validate(pi, run, "check-decision-closure.py", drafts, signal);
       return "design";
@@ -250,4 +241,76 @@ export async function nextStage(
     default:
       throw new Error(`nextStage handles only the builtin stages; use checkDeliveryPhase for ${run.stage}.`);
   }
+}
+
+export type Adoption = { stage: "decision" | "research" | "prd" | "design"; goal: string; researched: boolean };
+
+async function prdDraftPaths(cwd: string, id: string): Promise<string[]> {
+  const prdRoot = join(cwd, ".ai", "prd");
+  let entries: Dirent[];
+  try {
+    entries = await readdir(prdRoot, { withFileTypes: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    // A missing or non-directory .ai/prd means no drafts; anything else is a real failure worth surfacing.
+    if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+    return [];
+  }
+  const drafts: string[] = [];
+  // readdir order is filesystem-dependent; sort so drafts[0] and the adoption goal chain are deterministic.
+  entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  for (const entry of entries) {
+    if (entry.isDirectory() && await isFile(join(prdRoot, entry.name, `${id}.md`))) {
+      drafts.push(`.ai/prd/${entry.name}/${id}.md`);
+    }
+  }
+  return drafts;
+}
+
+// Missing (ENOENT), directory-instead-of-file (EISDIR) and non-directory-parent (ENOTDIR) all mean "no
+// artifact here"; real failures such as EACCES propagate so they surface to the user.
+async function readMaybe(path: string, signal?: AbortSignal): Promise<string | undefined> {
+  return readFile(path, { encoding: "utf8", signal }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT" && error.code !== "EISDIR" && error.code !== "ENOTDIR") throw error;
+    return undefined;
+  });
+}
+
+function headingOf(text: string | undefined): string | undefined {
+  const first = text?.trim().split(/\r?\n/, 1)[0];
+  // ATX headings need a space after # (or a bare #); tag-like "#word" lines must not become the goal.
+  return first === undefined ? undefined : /^#(?:[ \t][^\r\n]*)?$/.exec(first)?.[0]?.replace(/^#\s*/, "").trim() || undefined;
+}
+
+/**
+ * Infers where a task whose earlier stages ran outside this workflow (via /t-tool or another agent) should
+ * continue, from on-disk .ai artifacts only. File-existence based by design: apart from Research First routing
+ * (which the prd/design gates never re-check), adoption does not re-validate artifact contents; the stage
+ * gates validate the adopted stage's own artifacts once the run advances. Adoption reaches at most the design
+ * stage; pre-existing delivery progress is resumed by the delivery stages re-reviewing its evidence.
+ */
+export async function inferAdoption(cwd: string, id: string, signal?: AbortSignal): Promise<Adoption | undefined> {
+  const [design, drafts, decision, research] = await Promise.all([
+    readMaybe(join(cwd, ".ai", "design", `${id}.md`), signal),
+    prdDraftPaths(cwd, id),
+    readMaybe(join(cwd, ".ai", "decision", `${id}.md`), signal),
+    readMaybe(join(cwd, ".ai", "tech-research", `${id}.md`), signal),
+  ]);
+  const draft = drafts[0];
+  // Same emptiness test as the research gate, so an empty note cannot pass as finished research.
+  const researched = research !== undefined && !!research.trim();
+  const title = headingOf(design)
+    ?? (draft ? headingOf(await readMaybe(join(cwd, draft), signal)) : undefined)
+    ?? headingOf(decision);
+  const goal = title ?? `Continue task ${id} from existing .ai artifacts.`;
+  // Research First routes to research before any later-stage anchor: the prd/design gates do not re-check
+  // the decision verdict themselves (see nextStage), so adoption must uphold that routing.
+  if (decision !== undefined && !researched && verdictOf(decision) === "Research First") {
+    return { stage: "research", goal, researched };
+  }
+  if (design !== undefined) return { stage: "design", goal, researched };
+  // The prd gate requires exactly one draft, so ambiguous draft sets must not anchor the prd stage.
+  if (drafts.length === 1) return { stage: "prd", goal, researched };
+  if (decision !== undefined) return { stage: "decision", goal, researched };
+  return undefined;
 }

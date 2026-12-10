@@ -14,7 +14,7 @@
 /workflow csv-export 给报表列表增加 CSV 导出，沿用当前筛选条件
 ```
 
-阶段需要人工裁决时，问题出现在原 Pi 会话的选择菜单或文本框里，未作答会一直保留。用 `/workflow csv-export --pause` 暂停；之后重新打开原会话，运行 `/workflow csv-export` 就能恢复待答问题或当前阶段。
+阶段需要人工裁决时，问题出现在原 Pi 会话的选择菜单或文本框里，未作答会一直保留。用 `/workflow csv-export --pause` 暂停；之后重新打开原会话，运行 `/workflow csv-export` 就能恢复待答问题或当前阶段。前置阶段在 Pi 之外（`/t-tool` 或其它 agent）完成时按产物接管而不是重跑：不带目标运行 `/workflow csv-export` 会从该任务的 `.ai/` 产物推断当前阶段继续，只有磁盘上没有任何决策、PRD 或设计产物时才必须提供目标。
 
 实现和测试由对应阶段完成，验收交给独立的只读会话，只读核查原始证据而不是重做一遍。全部实现阶段通过验收后，工作流依次运行 `t-simplify`、`t-review --fix` 和 `t-push`，推送到已配置的上游，然后才进入适用的 Demo 阶段（如 `web-demo`）。Demo 批次跳过 `t-review`，只运行 `t-simplify` 和 `t-push`。
 
@@ -106,7 +106,7 @@ Figma 素材转换所需的 `ffmpeg`、`ffprobe`、`svgo` 和 `kyz` 由 t-tools 
 
 ## 工作流细节
 
-在启用了 Codemode 的 Pi 会话里给出任务 ID 和开发目标。扩展从当前 `t-tools` 源的 `protocols/task-phase-execution.md` 解析适用阶段与角色，并在实现阶段与 Demo 阶段验收后自动提交并推送到当前分支已经配置的上游。推送使用目标项目的本地 CI。
+在启用了 Codemode 的 Pi 会话里给出任务 ID 和开发目标。目标只有全新任务才必须提供：会话内没有已保存的运行记录时，`/workflow <task-id>` 从该任务的决策、PRD 或设计产物接管，从推断出的阶段开始（decision、research、PRD 或 design，最深到设计），goal 缺省取产物标题。扩展从当前 `t-tools` 源的 `protocols/task-phase-execution.md` 解析适用阶段与角色，并在实现阶段与 Demo 阶段验收后自动提交并推送到当前分支已经配置的上游。推送使用目标项目的本地 CI。
 
 Pi 为立项、按需预研、PRD、技术设计、各交付阶段创建独立上下文，通过 `.ai/` 中的产物交接。设计阶段会在门禁中确认本次适用的交付阶段顺序（如 `implementation -> web-demo`，或仅做扩展包交付时的 `pi`）。需要人工裁决时，在原 Pi 会话的选择菜单或文本框里回答。模块设计、验收和代码审查可以派发给另外的只读子会话。
 

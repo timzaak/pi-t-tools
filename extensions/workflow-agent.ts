@@ -7,8 +7,9 @@ import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Type, type Static, type TSchema } from "typebox";
 import { formatProjectConfigPrompt, type ProjectConfig, type ProjectConfigFilter } from "./project-config.ts";
-import { isFile, slugPattern, toPosix } from "./t-tools-source.ts";
-import type { Selection } from "./workflow-models.ts";
+import { isFile, message, slugPattern, toPosix } from "./t-tools-source.ts";
+import { formatSelection, type Selection } from "./workflow-models.ts";
+import type { WorkflowProgress } from "./workflow-progress.ts";
 import { Value } from "typebox/value";
 
 const string = Type.String({ minLength: 1 });
@@ -60,6 +61,15 @@ const reviewOutput = Type.Object({
 });
 
 export type PendingVerification = Static<typeof pendingVerification>;
+type ReviewResult = Static<typeof reviewOutput>;
+
+/** An acceptance is rejected when any gate failed or is unverified, or any finding is worse than P2. */
+function rejectionOf(result: ReviewResult): boolean {
+  const { gates, findings } = result.task_completion;
+  return !gates.some((gate) => gate.result === "passed") ||
+    gates.some((gate) => gate.result === "failed" || gate.result === "unverified") ||
+    findings.some((finding) => finding.severity !== "P2");
+}
 
 export type ReviewReceipt = {
   path: string;
@@ -70,36 +80,41 @@ export type ReviewReceipt = {
 async function runWorker<S extends TSchema>(
   ctx: ExtensionContext, selection: Selection, source: string, role: string, instructions: string, schema: S,
   projectConfig?: ProjectConfig, filter?: ProjectConfigFilter, signal?: AbortSignal,
+  progress?: WorkflowProgress, label?: string, validate?: (result: Static<S>) => void,
 ): Promise<Static<S>> {
   if (!selection.model) throw new Error("Select a configured Pi model before delegating a workflow role.");
   if (!slugPattern.test(role)) throw new Error(`Invalid workflow role name: ${role}.`);
   signal?.throwIfAborted();
-  const roleText = await readFile(join(source, "agents", `${role}.md`), "utf8");
-  const agentDir = getAgentDir();
-  const settingsManager = SettingsManager.inMemory();
-  const resourceLoader = new DefaultResourceLoader({
-    cwd: ctx.cwd, agentDir, settingsManager, noExtensions: true, noSkills: true,
-    noPromptTemplates: true, noThemes: true, noContextFiles: true,
-  });
-  await resourceLoader.reload();
-  let submission: Static<S> | undefined;
-  const submit = defineTool({
-    name: "workflow_submit", label: "Submit independent workflow result",
-    description: "Return the structured findings and document to the caller without writing files.",
-    parameters: schema,
-    async execute(_id, result) {
-      submission = result;
-      return { content: [{ type: "text", text: "Independent result received." }], details: {}, terminate: true };
-    },
-  });
-  const { session } = await createAgentSession({
-    cwd: ctx.cwd, agentDir, model: selection.model, thinkingLevel: selection.thinkingLevel,
-    tools: ["read", "grep", "find", "ls", submit.name], customTools: [submit], settingsManager, resourceLoader,
-    sessionManager: SessionManager.inMemory(ctx.cwd),
-  });
-  const abort = () => { void session.abort(); };
-  signal?.addEventListener("abort", abort, { once: true });
+  const handle = progress?.startSubagent({ label: label ?? role, model: formatSelection(selection) || undefined });
+  let session: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
+  let unsubscribe: (() => void) | undefined;
+  const abort = () => { void session?.abort(); };
   try {
+    const roleText = await readFile(join(source, "agents", `${role}.md`), "utf8");
+    const agentDir = getAgentDir();
+    const settingsManager = SettingsManager.inMemory();
+    const resourceLoader = new DefaultResourceLoader({
+      cwd: ctx.cwd, agentDir, settingsManager, noExtensions: true, noSkills: true,
+      noPromptTemplates: true, noThemes: true, noContextFiles: true,
+    });
+    await resourceLoader.reload();
+    let submission: Static<S> | undefined;
+    const submit = defineTool({
+      name: "workflow_submit", label: "Submit independent workflow result",
+      description: "Return the structured findings and document to the caller without writing files.",
+      parameters: schema,
+      async execute(_id, result) {
+        submission = result;
+        return { content: [{ type: "text", text: "Independent result received." }], details: {}, terminate: true };
+      },
+    });
+    ({ session } = await createAgentSession({
+      cwd: ctx.cwd, agentDir, model: selection.model, thinkingLevel: selection.thinkingLevel,
+      tools: ["read", "grep", "find", "ls", submit.name], customTools: [submit], settingsManager, resourceLoader,
+      sessionManager: SessionManager.inMemory(ctx.cwd),
+    }));
+    signal?.addEventListener("abort", abort, { once: true });
+    unsubscribe = handle ? session.subscribe(handle.onEvent) : undefined;
     signal?.throwIfAborted();
     await session.prompt([
       `# Agent Role: ${role}\n${roleText}`,
@@ -112,6 +127,9 @@ async function runWorker<S extends TSchema>(
       signal?.throwIfAborted();
       if (submission !== undefined) {
         if (!Value.Check(schema, submission)) throw new Error(`The ${role} session submitted an invalid structured result.`);
+        // Rejecting validations run before finish() so a discarded result shows as failed, not "Done".
+        validate?.(submission);
+        handle?.finish();
         return submission;
       }
       const last = session.messages.at(-1);
@@ -121,22 +139,30 @@ async function runWorker<S extends TSchema>(
       const response = session.getLastAssistantText()?.trim() || "";
       try {
         const json: unknown = JSON.parse(response.replace(/^```(?:json)?\s*|\s*```$/gi, ""));
-        if (Value.Check(schema, json)) return json;
+        if (Value.Check(schema, json)) {
+          validate?.(json);
+          handle?.finish();
+          return json;
+        }
       } catch {
         // The schema-backed tool can recover the findings from a prose response.
       }
       if (attempt === 0) await session.prompt("Submit your existing findings using workflow_submit now.");
     }
     throw new Error(`The ${role} session did not submit a valid structured result.`);
+  } catch (error) {
+    handle?.fail(message(error));
+    throw error;
   } finally {
+    unsubscribe?.();
     signal?.removeEventListener("abort", abort);
-    session.dispose();
+    session?.dispose();
   }
 }
 
 export async function draftModule(
   ctx: ExtensionContext, selection: Selection, source: string, feature: string, module: string, handoff: string,
-  projectConfig?: ProjectConfig, signal?: AbortSignal,
+  projectConfig?: ProjectConfig, signal?: AbortSignal, progress?: WorkflowProgress,
 ) {
   const output = `.ai/design/${feature}/${module}.md`;
   const moduleRole = `${module}-design`;
@@ -145,44 +171,46 @@ export async function draftModule(
     `Design only module ${JSON.stringify(module)}. Its output path is ${JSON.stringify(output)}.`,
     "Return task_completion and design_result per the design contract. On success return the full Markdown as document for the main session to validate and write.",
     `Handoff:\n${handoff}`,
-  ].join("\n\n"), designOutput, projectConfig, { guideTopics: ["core", module], protocolStages: ["core", "design", module] }, signal);
-  if (result.design_result.doc_path !== output) {
-    throw new Error("The module designer returned an invalid result or target path.");
-  }
-  if (result.task_completion.status === "success") {
-    const check = result.design_result.self_check;
-    if (!result.document?.trim() || result.design_result.needs_user_answer.length ||
-        !check.template_complete || !check.paths_verified || check.unresolved_placeholders) {
-      throw new Error("The successful module draft has unresolved design checks.");
+  ].join("\n\n"), designOutput, projectConfig, { guideTopics: ["core", module], protocolStages: ["core", "design", module] }, signal, progress, `${role} (${module})`, (result) => {
+    if (result.design_result.doc_path !== output) {
+      throw new Error("The module designer returned an invalid result or target path.");
     }
-  }
+    if (result.task_completion.status === "success") {
+      const check = result.design_result.self_check;
+      if (!result.document?.trim() || result.design_result.needs_user_answer.length ||
+          !check.template_complete || !check.paths_verified || check.unresolved_placeholders) {
+        throw new Error("The successful module draft has unresolved design checks.");
+      }
+    }
+  });
   return result;
 }
 
 export async function reviewPhase(
   ctx: ExtensionContext, selection: Selection, source: string, feature: string, phase: string, role: string,
   handoff: string, upstreamPending: PendingVerification, changeScope: Record<string, false>,
-  projectConfig?: ProjectConfig, signal?: AbortSignal,
+  projectConfig?: ProjectConfig, signal?: AbortSignal, progress?: WorkflowProgress,
 ) {
   const result = await runWorker(ctx, selection, source, role, [
     `Review ${JSON.stringify(feature)} phase ${phase} under the acceptance and verification-evidence contracts. Independently check the raw logs, coverage, and applicability. Reuse valid dev/test run evidence when the contract permits. Require a new execution only for missing or invalid evidence, or a requirement for an independent rerun. Mark a missing required check unverified and explain what the caller needs to run.`,
     "Return task_completion per the acceptance contract plus a Markdown string report. Omit report_path; the extension will save the report unchanged.",
     ...(upstreamPending.length ? [`Upstream scenarios to close: ${JSON.stringify(upstreamPending)}.`] : []),
     `Handoff:\n${handoff}`,
-  ].join("\n\n"), reviewOutput, projectConfig, { guideTopics: ["core", phase], protocolStages: ["core", "execution", phase] }, signal);
-  if (!result.report.trim()) {
-    throw new Error("The verifier returned an incomplete acceptance report.");
-  }
+  ].join("\n\n"), reviewOutput, projectConfig, { guideTopics: ["core", phase], protocolStages: ["core", "execution", phase] }, signal, progress, `${role} (${phase})`, (result) => {
+    if (!result.report.trim()) {
+      throw new Error("The verifier returned an incomplete acceptance report.");
+    }
+    const { gates, findings } = result.task_completion;
+    const rejected = rejectionOf(result);
+    const expected = rejected ? "REJECTED" : findings.length ? "ACCEPTED_WITH_IMPROVEMENTS" : "ACCEPTED";
+    if (result.task_completion.acceptance_result !== expected ||
+        result.task_completion.status !== (rejected ? "failed" : "success") ||
+        gates.some((gate) => gate.result === "passed" ? !gate.evidence.length : !gate.reason?.trim())) {
+      throw new Error("The verifier's conclusion disagrees with its gates or findings.");
+    }
+  });
   const completion = result.task_completion;
-  const { gates, findings } = completion;
-  const rejected = !gates.some((gate) => gate.result === "passed") ||
-    gates.some((gate) => gate.result === "failed" || gate.result === "unverified") ||
-    findings.some((finding) => finding.severity !== "P2");
-  const expected = rejected ? "REJECTED" : findings.length ? "ACCEPTED_WITH_IMPROVEMENTS" : "ACCEPTED";
-  if (completion.acceptance_result !== expected || completion.status !== (rejected ? "failed" : "success") ||
-      gates.some((gate) => gate.result === "passed" ? !gate.evidence.length : !gate.reason?.trim())) {
-    throw new Error("The verifier's conclusion disagrees with its gates or findings.");
-  }
+  const rejected = rejectionOf(result);
 
   signal?.throwIfAborted();
   const root = await realpath(ctx.cwd);
@@ -236,9 +264,9 @@ export const qualityRoles = Object.keys(qualityOutput);
 
 export function reviewChanges(
   ctx: ExtensionContext, selection: Selection, source: string, role: Static<typeof qualityRole>, handoff: string,
-  projectConfig?: ProjectConfig, signal?: AbortSignal,
+  projectConfig?: ProjectConfig, signal?: AbortSignal, progress?: WorkflowProgress, label?: string,
 ) {
   return runWorker(ctx, selection, source, role,
     `Use the supplied diff, source paths and instructions to complete only the assigned review. Return your result through workflow_submit.\n\nHandoff:\n${handoff}`,
-    qualityOutput[role], projectConfig, { guideTopics: ["core"], protocolStages: ["core", "quality"] }, signal);
+    qualityOutput[role], projectConfig, { guideTopics: ["core"], protocolStages: ["core", "quality"] }, signal, progress, label);
 }

@@ -14,7 +14,7 @@ Daily work has two entry points.
 /workflow csv-export add CSV export to the report list, keeping the current filters
 ```
 
-When a stage needs a human decision, the question appears in the original Pi session as a choice menu or a text box and stays open until you answer it. Pause with `/workflow csv-export --pause`; reopen the same session later and run `/workflow csv-export` to resume the pending question or the current stage.
+When a stage needs a human decision, the question appears in the original Pi session as a choice menu or a text box and stays open until you answer it. Pause with `/workflow csv-export --pause`; reopen the same session later and run `/workflow csv-export` to resume the pending question or the current stage. Stages that already ran outside Pi — through `/t-tool` or another agent — are adopted rather than repeated: `/workflow csv-export` without a goal infers the current stage from the task's on-disk `.ai/` artifacts, and a goal is required only when no decision, PRD, or design artifacts exist.
 
 Implementation and testing happen inside their stages. Acceptance is done by a separate read-only session that re-checks the original evidence instead of re-running the work. After all implementation stages pass acceptance, the workflow runs `t-simplify`, `t-review --fix`, and `t-push` in order, pushes to the configured upstream, and only then starts the applicable demo stages (such as `web-demo`). Demo batches skip `t-review` and run `t-simplify` and `t-push` only.
 
@@ -106,7 +106,7 @@ Model references use Pi's `provider/id` format with a mandatory provider prefix;
 
 ## Workflow details
 
-Run `/workflow <task-id> <goal>` in a Pi session with Codemode enabled. The extension resolves the applicable stages and roles from `protocols/task-phase-execution.md` in the current t-tools source and, after acceptance in the implementation and demo stages, commits and pushes to the upstream configured for the current branch. Pushes run the target project's local CI.
+Run `/workflow <task-id> <goal>` in a Pi session with Codemode enabled. The goal is required only for brand-new tasks: when no run is saved in the session, `/workflow <task-id>` adopts the task from its decision, PRD, or design artifacts, starting at the inferred stage (decision, research, PRD, or design — never past the design gate) with a goal derived from the artifacts. The extension resolves the applicable stages and roles from `protocols/task-phase-execution.md` in the current t-tools source and, after acceptance in the implementation and demo stages, commits and pushes to the upstream configured for the current branch. Pushes run the target project's local CI.
 
 Pi creates an isolated context for each part: task setup, on-demand research, PRD, technical design, and each delivery stage, handing off through artifacts under `.ai/`. The design gate confirms the delivery stage order for this run, for example `implementation -> web-demo`, or `pi` alone for extension-package work. Questions that need a human decision are answered in the original Pi session. Module design, acceptance, and code review can be dispatched to separate read-only subsessions.
 

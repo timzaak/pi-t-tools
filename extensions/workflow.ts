@@ -3,14 +3,15 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { Type } from "typebox";
 import { loadProjectConfig, type ProjectConfig, type ProjectConfigFilter } from "./project-config.ts";
-import { hasSkill, isFile, resolveSource, skillPrompt, toPosix } from "./t-tools-source.ts";
+import { hasSkill, isFile, message, resolveSource, skillPrompt, toPosix } from "./t-tools-source.ts";
 import { draftModule, qualityRole, qualityRoles, reviewChanges, reviewPhase, type PendingVerification, type ReviewReceipt } from "./workflow-agent.ts";
 import { formatSelection, readModelConfig, selectModel, validateModelConfig, type ModelConfig } from "./workflow-models.ts";
 import { checkNoQualityChanges, checkQualityReport, pushRecoveryFingerprint, pushVerifiedChanges, worktreeFingerprint } from "./workflow-delivery.ts";
 import {
-  checkDeliveryPhase, designDocuments, isDemoPhase, loadPhaseCatalog, nextStage, validateActivePhases,
+  checkDeliveryPhase, designDocuments, inferAdoption, isDemoPhase, loadPhaseCatalog, nextStage, validateActivePhases,
   type Phase, type PhaseCatalog,
 } from "./workflow-gates.ts";
+import { formatWorkflowHeader, WorkflowProgress, workflowStatusKey } from "./workflow-progress.ts";
 import { runStageSession } from "./workflow-session.ts";
 
 type BuiltinStage = "decision" | "research" | "prd" | "design" | "simplify" | "review" | "revalidate" | "push";
@@ -30,6 +31,7 @@ type Run = {
   phases?: Phase[];
   deliveryBatch?: DeliveryBatch;
   revalidateQueue?: Phase[];
+  revalidateRounds?: Partial<Record<Phase, number>>;
   reviews: Partial<Record<Phase, ReviewReceipt>>;
   pending?: Question;
   lastAnswer?: Answer;
@@ -43,7 +45,7 @@ type Run = {
 };
 
 const entryType = "t-tools-workflow-v1";
-const statusKey = "t-tools-workflow";
+const maxRevalidateRounds = 2;
 const builtinSkills: Record<BuiltinStage, string> = {
   decision: "t-decision", research: "t-tech-research", prd: "t-prd", design: "t-design",
   simplify: "t-simplify", review: "t-review", revalidate: "t-super-run", push: "t-push",
@@ -101,9 +103,9 @@ function stageGuide(run: Run, catalog: PhaseCatalog, targetPhase?: Phase): strin
     case "review":
       return "Dispatch each required finder wave together through workflow_review_agents and dispatch independent verifier batches using the same tool. Follow the review contract. Complete --fix and resolve any pending verification or fixes before checkpointing with the report path. Pass noChanges: true only for the skill's NO_CHANGES result.";
     case "revalidate":
-      return `The accepted code changed after ${targetPhase} acceptance. Check the saved ${targetPhase} plan and prior evidence, rerun checks whose evidence is stale against the current snapshot, then use workflow_agent with kind accept for a new independent review. Record the new evidence and report in the ${targetPhase} phase. Preserve the intended reviewed changes.`;
+      return `The accepted code changed after ${targetPhase} acceptance. Check the saved ${targetPhase} plan and prior evidence, rerun checks whose evidence is stale against the current snapshot, then use workflow_agent with kind accept for a new independent review (revalidation is capped at ${maxRevalidateRounds} rounds per phase; avoid redundant acceptance reruns). Record the new evidence and report in the ${targetPhase} phase. Preserve the intended reviewed changes.`;
     case "push":
-      return "Perform t-push preparation, including comment audit and summarizing the actual diff. Instead of generating a CI session or calling push.py directly, call workflow_push with the commit message. The extension runs the selected t-tools script with the saved CI session. If the tool reports changed inputs, stop so they can be revalidated. If a check fails, diagnose it and use the same tool after a fix. Checkpoint only after the tool confirms the push.";
+      return "Perform t-push preparation, including comment audit and summarizing the actual diff. Instead of generating a CI session or calling push.py directly, call workflow_push with the commit message. The extension runs the selected t-tools script with the saved CI session. If a check fails, diagnose it and use the same tool after a fix. Checkpoint only after the tool confirms the push.";
     default:
       if (isDemoPhase(catalog, run.stage)) {
         return `Execute the ${run.stage} phase and use workflow_agent with kind accept to independently review it, including all applicable upstream verification scenarios.`;
@@ -112,9 +114,8 @@ function stageGuide(run: Run, catalog: PhaseCatalog, targetPhase?: Phase): strin
   }
 }
 
-export function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
+// Re-exported for existing importers such as t-tool.ts; the implementation lives in t-tools-source.ts.
+export { message };
 
 async function ask(ctx: ExtensionContext, pending: Question, signal?: AbortSignal): Promise<string | undefined> {
   if (!ctx.hasUI) return;
@@ -187,8 +188,7 @@ export function registerWorkflow(pi: ExtensionAPI) {
   }
 
   function show(run: Run, ctx: ExtensionContext) {
-    const model = run.stageModel ? ` · ${run.stageModel}` : "";
-    ctx.ui.setStatus(statusKey, run.status === "finished" ? undefined : `Workflow ${run.id} · ${run.stage} · ${run.status}${model}`);
+    ctx.ui.setStatus(workflowStatusKey, run.status === "finished" ? undefined : formatWorkflowHeader(run.id, run.stage, run.status, run.stageModel));
   }
 
   function answered(run: Run, pending: Question, answer: string) {
@@ -198,13 +198,16 @@ export function registerWorkflow(pi: ExtensionAPI) {
   }
 
   async function runWorkflow(
-    run: Run, ctx: ExtensionContext, signal: AbortSignal, config: ModelConfig, catalog: PhaseCatalog, projectConfig?: ProjectConfig,
+    run: Run, ctx: ExtensionContext, signal: AbortSignal, config: ModelConfig, catalog: PhaseCatalog,
+    progress: WorkflowProgress, projectConfig?: ProjectConfig,
   ) {
     if (run.pending) {
       const pending = run.pending;
+      progress.setWaiting(pending.question, run.stage);
       const answer = await ask(ctx, pending, signal);
       if (!answer || signal.aborted) return;
       answered(run, pending, answer);
+      progress.setResumed();
     }
     while (true) {
       signal.throwIfAborted();
@@ -230,11 +233,11 @@ export function registerWorkflow(pi: ExtensionAPI) {
         ...(stage === "push" && !run.pushSession ? { pushSession: randomUUID() } : {}),
       });
       show(run, ctx);
+      progress.startStage(stage, run.stageModel);
 
       let passed = false;
       let failure: string | undefined;
-      let revalidate = false;
-      let pushed = false;
+      let pushedFingerprint: string | undefined;
       let reviewReport: { report?: string; noChanges?: boolean } = {};
       let designPhases: Phase[] | undefined;
       const batchOf = () => run.deliveryBatch ?? "implementation";
@@ -253,8 +256,8 @@ export function registerWorkflow(pi: ExtensionAPI) {
           return {};
         }
         if (stage === "push") {
-          if (!pushed) throw new Error("t-push has not confirmed a remote commit in this attempt.");
-          if (await worktreeFingerprint(pi, run, signal) !== run.validatedFingerprint) {
+          if (!pushedFingerprint) throw new Error("t-push has not confirmed a remote commit in this attempt.");
+          if (await worktreeFingerprint(pi, run, signal) !== pushedFingerprint) {
             throw new Error("The working tree changed after the push completed.");
           }
           return checkDeliveryPhase(pi, run, batchEndPhase(), catalog, signal);
@@ -280,6 +283,7 @@ export function registerWorkflow(pi: ExtensionAPI) {
           async execute(_id, pending, toolSignal, _update, childCtx) {
             save(run, { status: "waiting", pending });
             show(run, ctx);
+            progress.setWaiting(pending.question, stage);
             const answer = await ask(ctx, pending, toolSignal ?? signal);
             if (!answer || signal.aborted || toolSignal?.aborted) {
               childCtx.abort();
@@ -287,6 +291,7 @@ export function registerWorkflow(pi: ExtensionAPI) {
             }
             answered(run, pending, answer);
             show(run, ctx);
+            progress.setResumed();
             return { content: [{ type: "text", text: answer }], details: { status: "answered", answer } };
           },
         });
@@ -306,11 +311,15 @@ export function registerWorkflow(pi: ExtensionAPI) {
               if (stage !== "design" || !module) throw new Error("Provide a module ID during design.");
               const result = await draftModule(
                 ctx, selectModel(ctx, config, stage, "design") ?? selection, run.source, run.id, module, handoff,
-                projectConfig, toolSignal ?? signal,
+                projectConfig, toolSignal ?? signal, progress,
               );
               return { content: [{ type: "text", text: JSON.stringify(result) }], details: null };
             }
             if (!targetPhase) throw new Error("Acceptance runs in a delivery phase.");
+            const priorRevalidateRounds = stage === "revalidate" ? (run.revalidateRounds?.[targetPhase] ?? 0) : 0;
+            if (stage === "revalidate" && priorRevalidateRounds >= maxRevalidateRounds) {
+              throw new Error(`Revalidation for ${targetPhase} reached the maximum of ${maxRevalidateRounds} rounds.`);
+            }
             const role = catalog.acceptRoles[targetPhase];
             const activePhases = resolveActivePhases(run, catalog);
             const index = activePhases.indexOf(targetPhase);
@@ -321,7 +330,7 @@ export function registerWorkflow(pi: ExtensionAPI) {
             const before = await worktreeFingerprint(pi, run, toolSignal ?? signal);
             const { receipt, output } = await reviewPhase(
               ctx, selectModel(ctx, config, stage, "accept") ?? selection, run.source, run.id, targetPhase, role, handoff,
-              upstreamPending, catalog.changeScope, projectConfig, toolSignal ?? signal,
+              upstreamPending, catalog.changeScope, projectConfig, toolSignal ?? signal, progress,
             );
             if (await worktreeFingerprint(pi, run, toolSignal ?? signal) !== before) {
               throw new Error("The worktree changed during independent acceptance. Review the current evidence again.");
@@ -329,6 +338,11 @@ export function registerWorkflow(pi: ExtensionAPI) {
             save(run, {
               reviews: { ...run.reviews, [targetPhase]: receipt },
               validatedFingerprint: receipt ? before : undefined,
+              // Only completed (receipt-producing) rounds count toward the cap: a rejected acceptance
+              // consumed no acceptance run and must not strand the phase at the round limit.
+              ...(stage === "revalidate" && receipt
+                ? { revalidateRounds: { ...run.revalidateRounds, [targetPhase]: priorRevalidateRounds + 1 } }
+                : {}),
             });
             return { content: [{ type: "text", text: JSON.stringify(output) }], details: null };
           },
@@ -344,8 +358,11 @@ export function registerWorkflow(pi: ExtensionAPI) {
           async execute(_id, { tasks }, toolSignal) {
             const allowed = stage === "simplify" ? ["simplify-reviewer"] : ["review-finder", "review-verifier"];
             if (tasks.some((task) => !allowed.includes(task.role))) throw new Error("Use the review roles for the active skill.");
-            const results = await Promise.allSettled(tasks.map(({ role, handoff }) =>
-              reviewChanges(ctx, selectModel(ctx, config, stage, role) ?? selection, run.source, role, handoff, projectConfig, toolSignal ?? signal)));
+            const results = await Promise.allSettled(tasks.map(({ role, handoff }, index) =>
+              reviewChanges(
+                ctx, selectModel(ctx, config, stage, role) ?? selection, run.source, role, handoff,
+                projectConfig, toolSignal ?? signal, progress, `[${index + 1}/${tasks.length}] ${role}`,
+              )));
             const output = results.map((result) => result.status === "fulfilled"
               ? { result: result.value } : { error: message(result.reason) });
             return { content: [{ type: "text", text: JSON.stringify(output) }], details: output };
@@ -362,14 +379,10 @@ export function registerWorkflow(pi: ExtensionAPI) {
             if (run.status !== "running" || !run.pushSession) throw new Error("Resume the push stage before pushing.");
             await checkDeliveryPhase(pi, run, batchEndPhase(), catalog, operationSignal);
             const fingerprint = await worktreeFingerprint(pi, run, operationSignal);
-            if (fingerprint !== run.validatedFingerprint) {
-              revalidate = true;
-              throw new Error("The push inputs changed after acceptance. Finish this turn for revalidation.");
-            }
             try {
               const commit = await pushVerifiedChanges(pi, run, run.pushSession, input.message, fingerprint, operationSignal);
-              save(run, { pushedCommit: commit });
-              pushed = true;
+              save(run, { pushedCommit: commit, validatedFingerprint: fingerprint });
+              pushedFingerprint = fingerprint;
               return { content: [{ type: "text", text: `t-push confirmed remote commit ${commit}.` }], details: { commit } };
             } catch (error) {
               failure = message(error);
@@ -392,7 +405,7 @@ export function registerWorkflow(pi: ExtensionAPI) {
           async execute(_id, { outcome, reason, phases, report, noChanges }) {
             if (outcome === "blocked") {
               passed = false;
-              if (!revalidate) save(run, { status: "paused", reason: reason?.trim() || "The active t-tools skill reported a blocker." });
+              save(run, { status: "paused", reason: reason?.trim() || "The active t-tools skill reported a blocker." });
             } else {
               // A repeated completed checkpoint is idempotent; it must not un-pass a settled gate.
               if (passed) {
@@ -422,7 +435,7 @@ export function registerWorkflow(pi: ExtensionAPI) {
             };
           },
         });
-      }, stagePrompt(run, catalog, projectConfig), selection, signal);
+      }, stagePrompt(run, catalog, projectConfig), selection, signal, progress.onStageEvent);
 
       if (run.status !== "running") return;
       let next: Stage | undefined;
@@ -432,89 +445,85 @@ export function registerWorkflow(pi: ExtensionAPI) {
         answers: undefined,
         qualitySince: undefined,
       };
-      if (revalidate) {
-        const batch = batchOf();
-        next = "revalidate";
-        updates.deliveryBatch = batch;
-        updates.revalidateQueue = batchQueue(run, catalog, batch);
-      } else {
-        if (!passed) throw new Error(failure || "The stage has not passed its gate.");
-        const result = await check();
-        if (result.activePhases?.length) updates.phases = result.activePhases;
-        const activePhases = result.activePhases ?? resolveActivePhases(run, catalog);
+      if (!passed) throw new Error(failure || "The stage has not passed its gate.");
+      const result = await check();
+      if (result.activePhases?.length) updates.phases = result.activePhases;
+      const activePhases = result.activePhases ?? resolveActivePhases(run, catalog);
 
-        if (isDeliveryStage(stage, catalog)) {
-          const currentIsDemo = isDemoPhase(catalog, stage);
-          if (!currentIsDemo) {
-            if (result.next && !isDemoPhase(catalog, result.next)) {
-              next = result.next;
-            } else {
-              next = "simplify";
-              updates.deliveryBatch = "implementation";
-            }
-          } else if (result.next) {
+      if (isDeliveryStage(stage, catalog)) {
+        const currentIsDemo = isDemoPhase(catalog, stage);
+        if (!currentIsDemo) {
+          if (result.next && !isDemoPhase(catalog, result.next)) {
             next = result.next;
           } else {
             next = "simplify";
-            updates.deliveryBatch = "demo";
+            updates.deliveryBatch = "implementation";
           }
-        } else if (stage === "simplify") {
-          if (batchOf() === "implementation") {
-            next = "review";
-          } else {
-            const fingerprint = await worktreeFingerprint(pi, run, signal);
-            if (run.validatedFingerprint === fingerprint) {
-              next = "push";
-            } else {
-              next = "revalidate";
-              updates.revalidateQueue = batchQueue(run, catalog, "demo", activePhases);
-            }
-          }
-        } else if (stage === "review") {
+        } else if (result.next) {
+          next = result.next;
+        } else {
+          next = "simplify";
+          updates.deliveryBatch = "demo";
+        }
+      } else if (stage === "simplify") {
+        if (batchOf() === "implementation") {
+          next = "review";
+        } else {
           const fingerprint = await worktreeFingerprint(pi, run, signal);
           if (run.validatedFingerprint === fingerprint) {
             next = "push";
           } else {
             next = "revalidate";
-            updates.revalidateQueue = batchQueue(run, catalog, "implementation", activePhases);
+            updates.revalidateQueue = batchQueue(run, catalog, "demo", activePhases);
           }
-        } else if (stage === "revalidate") {
-          const batch = batchOf();
-          const fingerprint = await worktreeFingerprint(pi, run, signal);
-          if (run.validatedFingerprint !== fingerprint) {
-            throw new Error("The worktree changed again after independent acceptance.");
-          }
-          const allBatch = batchQueue(run, catalog, batch, activePhases);
-          const currentQueue = run.revalidateQueue?.length ? run.revalidateQueue : [targetPhase!];
-          const remaining = currentQueue.slice(1);
-          if (startFingerprint && fingerprint !== startFingerprint) {
-            const idx = allBatch.indexOf(targetPhase!);
-            for (const prior of idx > 0 ? allBatch.slice(0, idx) : []) {
-              if (!remaining.includes(prior)) remaining.push(prior);
-            }
-          }
-          if (remaining.length) {
-            next = "revalidate";
-            updates.revalidateQueue = remaining;
-          } else {
-            if (run.pushSession) {
-              const prior = await pushRecoveryFingerprint(pi, run, run.pushSession, signal);
-              if (prior && prior !== fingerprint) {
-                updates.pushSession = undefined;
-                updates.pushedCommit = undefined;
-              }
-            }
-            updates.revalidateQueue = undefined;
-            next = "push";
-          }
-        } else if (stage === "push") {
-          updates.pushSession = undefined;
-          updates.deliveryBatch = undefined;
-          updates.revalidateQueue = undefined;
-          next = result.next;
-        } else {
-          next = result.next;
         }
+      } else if (stage === "review") {
+        const fingerprint = await worktreeFingerprint(pi, run, signal);
+        if (run.validatedFingerprint === fingerprint) {
+          next = "push";
+        } else {
+          next = "revalidate";
+          updates.revalidateQueue = batchQueue(run, catalog, "implementation", activePhases);
+        }
+      } else if (stage === "revalidate") {
+        const batch = batchOf();
+        const fingerprint = await worktreeFingerprint(pi, run, signal);
+        if (run.validatedFingerprint !== fingerprint) {
+          throw new Error("The worktree changed again after independent acceptance.");
+        }
+        const allBatch = batchQueue(run, catalog, batch, activePhases);
+        const currentQueue = run.revalidateQueue?.length ? run.revalidateQueue : [targetPhase!];
+        const remaining = currentQueue.slice(1);
+        if (startFingerprint && fingerprint !== startFingerprint) {
+          const idx = allBatch.indexOf(targetPhase!);
+          for (const prior of idx > 0 ? allBatch.slice(0, idx) : []) {
+            if (!remaining.includes(prior) && (run.revalidateRounds?.[prior] ?? 0) < maxRevalidateRounds) {
+              remaining.push(prior);
+            }
+          }
+        }
+        if (remaining.length) {
+          next = "revalidate";
+          updates.revalidateQueue = remaining;
+        } else {
+          if (run.pushSession) {
+            const prior = await pushRecoveryFingerprint(pi, run, run.pushSession, signal);
+            if (prior && prior !== fingerprint) {
+              updates.pushSession = undefined;
+              updates.pushedCommit = undefined;
+            }
+          }
+          updates.revalidateQueue = undefined;
+          next = "push";
+        }
+      } else if (stage === "push") {
+        updates.pushSession = undefined;
+        updates.deliveryBatch = undefined;
+        updates.revalidateQueue = undefined;
+        updates.revalidateRounds = undefined;
+        next = result.next;
+      } else {
+        next = result.next;
       }
       signal.throwIfAborted();
       if (!next) {
@@ -526,12 +535,12 @@ export function registerWorkflow(pi: ExtensionAPI) {
   }
 
   pi.registerCommand("workflow", {
-    description: "Run, pause, or resume the t-tools development workflow",
+    description: "Run, adopt, pause, or resume the t-tools development workflow",
     async handler(args, ctx) {
       const [id = ""] = args.trim().split(/\s+/, 1);
       const goal = args.trim().slice(id.length).trim();
       if (!/^[\p{L}\p{N}][\p{L}\p{N}_-]{0,79}$/u.test(id) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(id)) {
-        ctx.ui.notify("Usage: /workflow <task-id> <goal>; resume with /workflow <task-id>.", "info");
+        ctx.ui.notify("Usage: /workflow <task-id> [goal]; resume or adopt with /workflow <task-id>.", "info");
         return;
       }
       if (goal === "--pause") {
@@ -549,8 +558,14 @@ export function registerWorkflow(pi: ExtensionAPI) {
           item.type === "custom" && item.customType === entryType &&
           typeof item.data === "object" && item.data !== null && "id" in item.data && item.data.id === id);
         const saved = entry?.type === "custom" ? entry.data as Run : undefined;
-        if ((saved && goal && goal !== saved.goal) || (!saved && !goal)) {
-          throw new Error(saved ? `Resume the saved task with /workflow ${id}.` : "Provide a goal for a new workflow.");
+        if (saved && goal && goal !== saved.goal) {
+          throw new Error(`Resume the saved task with /workflow ${id}.`);
+        }
+        // Without a saved run, adopt the task from on-disk .ai artifacts when earlier stages ran via /t-tool or another agent.
+        const adopted = saved ? undefined : await inferAdoption(ctx.cwd, id);
+        const finalGoal = goal || adopted?.goal;
+        if (!saved && !finalGoal) {
+          throw new Error("Provide a goal for a new workflow.");
         }
         if (!ctx.model) throw new Error("Select a configured Pi model.");
         if (!pi.getAllTools().some((tool) => tool.name === "codemode")) throw new Error("Enable Pi Codemode.");
@@ -570,22 +585,29 @@ export function registerWorkflow(pi: ExtensionAPI) {
           return;
         }
         const run: Run = saved ? { ...saved } : {
-          id, goal, cwd: ctx.cwd, source, stage: "decision", status: "paused", researched: false, reviews: {},
+          id, goal: finalGoal!, cwd: ctx.cwd, source,
+          stage: adopted?.stage ?? "decision", status: "paused",
+          researched: adopted?.researched ?? false, reviews: {},
         };
         const sessionFile = ctx.sessionManager.getSessionFile();
         const needsAnchor = sessionFile && !await isFile(sessionFile);
         if (active || !ctx.isIdle()) throw new Error("Wait for the current Pi turn or workflow before starting another.");
+        if (adopted) {
+          ctx.ui.notify(`Workflow ${id} adopted at stage ${adopted.stage} from existing .ai artifacts.`, "info");
+        }
         const unsubscribe = ctx.ui.onTerminalInput((data) => {
           if (data === "\x1b" && run.status === "running") {
             controller.abort();
             return { consume: true };
           }
         });
+        const progress = new WorkflowProgress(ctx, id);
         const task = Promise.resolve().then(async () => {
           if (needsAnchor) {
             // Pi persists custom entries only after the parent session has a conversation message.
+            progress.startAnchor(run.stage);
             await new Promise<void>((resolve, reject) => {
-              const prompt = `Start workflow ${id}.`;
+              const prompt = `Start workflow ${id} (session anchor; parent turn aborts automatically while stages run in isolated sessions).`;
               const cleanup = () => {
                 clearTimeout(timer);
                 controller.signal.removeEventListener("abort", stop);
@@ -603,8 +625,12 @@ export function registerWorkflow(pi: ExtensionAPI) {
                 reject(error);
               }
             });
+            ctx.ui.notify(
+              `Workflow ${id} started at stage ${run.stage} in isolated sessions (the aborted anchor turn above only initializes session persistence; live progress is shown below, press Esc to pause).`,
+              "info",
+            );
           }
-          await runWorkflow(run, ctx, controller.signal, config, catalog, projectConfig);
+          await runWorkflow(run, ctx, controller.signal, config, catalog, progress, projectConfig);
         }).catch((error: unknown) => {
           if (run.status !== "waiting") save(run, {
             status: "paused", reason: controller.signal.aborted ? "The stage was interrupted." : message(error),
@@ -612,6 +638,7 @@ export function registerWorkflow(pi: ExtensionAPI) {
         }).finally(() => {
           if (active?.controller === controller) active = undefined;
           anchor = undefined;
+          progress.dispose();
           unsubscribe();
           show(run, ctx);
           if (run.status === "finished") {

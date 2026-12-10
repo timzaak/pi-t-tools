@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { checkQualityReport } from "../extensions/workflow-delivery.ts";
-import { checkDeliveryPhase, loadPhaseCatalog, validateActivePhases } from "../extensions/workflow-gates.ts";
+import { checkDeliveryPhase, inferAdoption, loadPhaseCatalog, validateActivePhases } from "../extensions/workflow-gates.ts";
 import { readModelConfig, resolveReference, selectModel, validateModelConfig } from "../extensions/workflow-models.ts";
 import { openPiClient, packageRoot } from "./pi-rpc.mjs";
 
@@ -92,6 +92,20 @@ function stageTurn(request, id) {
     prompt: textOf(messages[start]),
     results: messages.slice(start + 1).filter((item) => item.role === "tool").map(textOf),
   };
+}
+
+// Settled gate turns only echo the gate outcome; active turns return the parsed stage prompt.
+function activeStage(request, id) {
+  const { prompt, results } = stageTurn(request, id);
+  const last = results.at(-1) ?? "";
+  if (last.includes("Gate passed") || last.includes("Script failed") || last.includes("Workflow paused")) return undefined;
+  const stage = /stage ([a-z-]+)\./.exec(prompt)?.[1];
+  assert.ok(stage, prompt);
+  return { prompt, results, stage };
+}
+
+function recordedGoal(prompt) {
+  return JSON.parse(/User goal: (".*?")\./.exec(prompt)[1]);
 }
 
 function qualitySubmit(request, role, prompt) {
@@ -490,6 +504,102 @@ test("real Pi isolates stages, resumes questions and interrupted push, and runs 
   const final = JSON.parse(await readFile(join(project.project, ".ai/super-run/smoke/.state.json"), "utf8"));
   const report = final.phases["web-demo"].tasks.accept.evidence[0];
   assert.equal(await readFile(join(project.project, report), "utf8"), "# Accepted fixture report");
+});
+
+// Artifacts as if decision, PRD and design had run outside Pi (/t-tool or another agent).
+const adoptedArtifacts = {
+  "project/.ai/decision/smoke.md": "# Decision\n\n- **结论**: Proceed\n",
+  "project/.ai/decision-log/smoke.md": "# Ledger\n",
+  "project/.ai/prd/core/smoke.md": "# Confirmed PRD\n",
+  "project/.ai/design/smoke.md": "Design complete",
+};
+
+test("real Pi adopts existing artifacts without a goal and keeps the run resumable", { timeout: 90_000 }, async (t) => {
+  const stages = [];
+  const goals = [];
+  const id = "smoke";
+  const project = await fixture(t, (request) => {
+    const turn = activeStage(request, id);
+    if (!turn) return { content: "Stage turn finished." };
+    if (!turn.results.length) {
+      stages.push(turn.stage);
+      goals.push(recordedGoal(turn.prompt));
+    }
+    if (turn.stage === "design") {
+      return toolCall(request, "codemode", { code: 'return await tools.workflow_checkpoint({outcome:"completed", phases:["implementation"]});' });
+    }
+    assert.equal(turn.stage, "implementation");
+    return toolCall(request, "codemode", { code: 'return await tools.workflow_checkpoint({outcome:"blocked", reason:"fixture pause after adoption"});' });
+  }, adoptedArtifacts);
+
+  const client = project.open();
+  client.send({ type: "prompt", message: "/workflow smoke" });
+  await client.next(notice("adopted at stage design from existing .ai artifacts"));
+  await client.next(notice("paused at implementation"));
+  client.send({ type: "prompt", message: "/workflow smoke a different goal" });
+  await client.next(notice("Resume the saved task with /workflow smoke"));
+  await client.close();
+  assert.deepEqual(stages, ["design", "implementation"]);
+  // The fixture design document has no H1, so the derived goal falls back to the PRD draft heading.
+  assert.deepEqual(goals, ["Confirmed PRD", "Confirmed PRD"]);
+});
+
+test("real Pi adopts a task at the prd stage when only decision and PRD exist", { timeout: 90_000 }, async (t) => {
+  const stages = [];
+  const goals = [];
+  const id = "smoke";
+  const { "project/.ai/design/smoke.md": omitted, ...preadoption } = adoptedArtifacts;
+  const project = await fixture(t, (request) => {
+    const turn = activeStage(request, id);
+    if (!turn) return { content: "Stage turn finished." };
+    if (!turn.results.length) {
+      stages.push(turn.stage);
+      goals.push(recordedGoal(turn.prompt));
+    }
+    if (turn.stage === "prd") return toolCall(request, "codemode", { code: checkpoint });
+    assert.equal(turn.stage, "design");
+    return toolCall(request, "codemode", { code: 'return await tools.workflow_checkpoint({outcome:"blocked", reason:"fixture pause at design"});' });
+  }, preadoption);
+
+  const client = project.open();
+  client.send({ type: "prompt", message: "/workflow smoke" });
+  await client.next(notice("adopted at stage prd from existing .ai artifacts"));
+  await client.next(notice("paused at design"));
+  await client.close();
+  assert.deepEqual(stages, ["prd", "design"]);
+  assert.deepEqual(goals, ["Confirmed PRD", "Confirmed PRD"]);
+});
+
+test("real Pi still requires a goal when no .ai artifacts exist", { timeout: 90_000 }, async (t) => {
+  const project = await fixture(t, () => ({ content: "unused" }));
+  const client = project.open();
+  client.send({ type: "prompt", message: "/workflow smoke" });
+  await client.next(notice("Provide a goal for a new workflow"));
+  await client.close();
+});
+
+test("real Pi prefers an explicit goal when adopting existing artifacts", { timeout: 90_000 }, async (t) => {
+  const stages = [];
+  const goals = [];
+  const id = "smoke";
+  const project = await fixture(t, (request) => {
+    const turn = activeStage(request, id);
+    if (!turn) return { content: "Stage turn finished." };
+    assert.equal(turn.stage, "design");
+    if (!turn.results.length) {
+      stages.push(turn.stage);
+      goals.push(recordedGoal(turn.prompt));
+    }
+    return toolCall(request, "codemode", { code: 'return await tools.workflow_checkpoint({outcome:"blocked", reason:"fixture pause at design"});' });
+  }, adoptedArtifacts);
+
+  const client = project.open();
+  client.send({ type: "prompt", message: "/workflow smoke Keep the exported columns" });
+  await client.next(notice("adopted at stage design from existing .ai artifacts"));
+  await client.next(notice("paused at design"));
+  await client.close();
+  assert.deepEqual(stages, ["design"]);
+  assert.deepEqual(goals, ["Keep the exported columns"]);
 });
 
 test("real Pi supports dynamic multi-implementation phases and flutter-demo (simplify without review, then revalidate and push)", { timeout: 90_000 }, async (t) => {
@@ -1038,4 +1148,225 @@ test("the review gate accepts an empty Fixes section but rejects missing or pend
   await assert.rejects(checkQualityReport(run, "review", report, since), /unresolved fixes/);
   await write("## 结论\nReview complete\n");
   await assert.rejects(checkQualityReport(run, "review", report, since), /missing the Fixes section/);
+});
+
+test("inferAdoption reads multi-line titles and requires an unambiguous PRD draft", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-adoption-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  await mkdir(join(cwd, ".ai", "decision"), { recursive: true });
+  await writeFile(join(cwd, ".ai", "decision", "smoke.md"), "# Export CSV columns\n\n- **结论**: Research First\n");
+  // A Research First verdict with an empty research slate routes a fresh adoption to the research stage,
+  // with the decision brief's H1 as the derived goal.
+  assert.deepEqual(await inferAdoption(cwd, "smoke"), { stage: "research", goal: "Export CSV columns", researched: false });
+  // A non-empty research report satisfies the research requirement; an empty one must not (same test as the gate).
+  await mkdir(join(cwd, ".ai", "tech-research"), { recursive: true });
+  await writeFile(join(cwd, ".ai", "tech-research", "smoke.md"), "# Findings\n\nDetails\n");
+  assert.deepEqual(await inferAdoption(cwd, "smoke"), { stage: "decision", goal: "Export CSV columns", researched: true });
+  await writeFile(join(cwd, ".ai", "tech-research", "smoke.md"), "   \n");
+  assert.deepEqual(await inferAdoption(cwd, "smoke"), { stage: "research", goal: "Export CSV columns", researched: false });
+  // The prd gate requires exactly one draft, so two drafts cannot anchor the prd stage; the goal still comes
+  // from the artifact-priority title chain, where the first draft's H1 beats the decision brief.
+  await mkdir(join(cwd, ".ai", "prd", "core"), { recursive: true });
+  await writeFile(join(cwd, ".ai", "prd", "core", "smoke.md"), "# First draft\n");
+  await mkdir(join(cwd, ".ai", "prd", "extra"), { recursive: true });
+  await writeFile(join(cwd, ".ai", "prd", "extra", "smoke.md"), "# Second draft\n");
+  assert.deepEqual(await inferAdoption(cwd, "smoke"), { stage: "research", goal: "First draft", researched: false });
+  await rm(join(cwd, ".ai", "prd", "extra"), { recursive: true, force: true });
+  // Research First still routes to research with a single draft present: the prd gate never re-checks the verdict.
+  assert.deepEqual(await inferAdoption(cwd, "smoke"), { stage: "research", goal: "First draft", researched: false });
+  await writeFile(join(cwd, ".ai", "decision", "smoke.md"), "# Export CSV columns\n\n- **结论**: Proceed\n");
+  assert.deepEqual(await inferAdoption(cwd, "smoke"), { stage: "prd", goal: "First draft", researched: false });
+});
+
+test("real Pi explains the anchor turn and streams live stage and subagent progress via widget", { timeout: 90_000 }, async (t) => {
+  const id = "progress-smoke";
+  const project = await fixture(t, (request) => {
+    const { prompt, results } = stageTurn(request, id);
+    if (prompt.includes("# Agent Role: project-design")) {
+      return toolCall(request, "workflow_submit", {
+        document: "# API Module\n",
+        task_completion: { status: "success", summary: "API module designed." },
+        design_result: {
+          doc_path: `.ai/design/${id}/api.md`,
+          decisions_applied: [],
+          needs_user_answer: [],
+          contract_summary: [],
+          contract_dependencies: [],
+          self_check: { template_complete: true, paths_verified: true, unresolved_placeholders: 0 },
+        },
+      });
+    }
+    const turn = activeStage(request, id);
+    if (!turn) return { content: "Stage turn finished." };
+    if (turn.stage === "design" && !results.length) {
+      return toolCall(request, "codemode", {
+        code: 'await tools.workflow_agent({ kind: "design", module: "api", handoff: "Draft api module." }); return await tools.workflow_checkpoint({ outcome: "blocked", reason: "progress test pause" });',
+      });
+    }
+    return toolCall(request, "codemode", { code: 'return await tools.workflow_checkpoint({ outcome: "blocked", reason: "progress test pause" });' });
+  }, {
+    [`project/.ai/decision/${id}.md`]: "# Progress smoke\n\n- **结论**: Proceed\n",
+    [`project/.ai/prd/core/${id}.md`]: "# Progress PRD\n",
+    [`project/.ai/design/${id}.md`]: "# Progress Design\n",
+  });
+
+  const client = project.open();
+  const widgets = [];
+  let sawAnchorNotice = false;
+  client.send({ type: "prompt", message: `/workflow ${id}` });
+  await client.next((event) => {
+    if (event.type === "extension_ui_request" && event.method === "notify" &&
+        event.message?.includes("aborted anchor turn above only initializes session persistence")) {
+      sawAnchorNotice = true;
+    }
+    if (event.type === "extension_ui_request" && event.method === "setWidget" && event.widgetKey === "t-tools-workflow") {
+      widgets.push(event.widgetLines);
+    }
+    return notice("paused at design")(event);
+  });
+  await client.close();
+
+  assert.equal(sawAnchorNotice, true, "expected startup notice explaining the aborted anchor turn");
+  const joined = widgets.filter(Array.isArray).map((lines) => lines.join("\n"));
+  assert.ok(joined.some((text) => text.includes(`Workflow ${id} · design · running`)), `missing stage widget: ${joined.join("\n---\n")}`);
+  assert.ok(joined.some((text) => text.includes("Subagents (") && text.includes("project-design (api)")), `missing subagent widget: ${joined.join("\n---\n")}`);
+  assert.equal(widgets.at(-1), undefined, "expected widget to be cleared when workflow pauses");
+});
+
+test("real Pi allows push-stage edits without revalidation and caps revalidate acceptance at 2 rounds", { timeout: 90_000 }, async (t) => {
+  const id = "cap-smoke";
+  const stages = [];
+  let acceptCallsInRevalidate = 0;
+  let sawCapError = false;
+  let implementationReport;
+  const project = await fixture(t, (request) => {
+    const { prompt, results } = stageTurn(request, id);
+    const last = results.at(-1) ?? "";
+    const qualityRole = /^# Agent Role: (simplify-reviewer|review-finder|review-verifier)/.exec(prompt)?.[1];
+    if (qualityRole) return qualitySubmit(request, qualityRole, prompt);
+    if (prompt.includes("# Agent Role: project-accept")) {
+      return toolCall(request, "workflow_submit", {
+        report: "# Accepted fixture report",
+        task_completion: {
+          summary: "Checked evidence.", status: "success", acceptance_result: "ACCEPTED",
+          gates: [{ name: "checks", result: "passed", evidence: [".ai/check.log"] }],
+          findings: [], pending_verification: [],
+        },
+      });
+    }
+    const turn = activeStage(request, id);
+    if (!turn) return { content: "Stage turn finished." };
+    const { stage } = turn;
+    if (!results.length) stages.push(stage);
+
+    if (stage === "design") {
+      return toolCall(request, "codemode", {
+        code: 'return await tools.workflow_checkpoint({outcome:"completed", phases:["implementation"]});',
+      });
+    }
+    if (stage === "implementation") {
+      if (!results.length) {
+        return toolCall(request, "codemode", {
+          code: codeWrite("app.txt", "impl v1") + codeWrite(".ai/check.log", "ok") +
+            'return await tools.workflow_agent({kind:"accept", handoff:"Check .ai/check.log."});',
+        });
+      }
+      implementationReport = last.match(/\.ai\/quality\/[\w.-]+\.md/)?.[0];
+      const state = {
+        feature: id, current_phase: null, active_phases: ["implementation"],
+        sources: { design: { documents: [`.ai/design/${id}.md`] } },
+        phases: { implementation: { status: "completed", tasks: {
+          dev: { status: "completed", evidence: [".ai/check.log"] },
+          accept: { status: "completed", evidence: [implementationReport] },
+        } } },
+      };
+      return toolCall(request, "codemode", { code: codeWrite(`.ai/super-run/${id}/.state.json`, JSON.stringify(state)) + checkpoint });
+    }
+    if (stage === "simplify") {
+      if (!results.length) {
+        return toolCall(request, "codemode", {
+          code: 'return await tools.workflow_review_agents({tasks:[{role:"simplify-reviewer", handoff:"Reuse"}]});',
+        });
+      }
+      const report = ".ai/quality/simplify-20261201-000001.md";
+      return toolCall(request, "codemode", {
+        code: codeWrite("app.txt", "simplified v2") + codeWrite(report, "## 结论\nSimplified") +
+          `return await tools.workflow_checkpoint({outcome:"completed", report:${JSON.stringify(report)}});`,
+      });
+    }
+    if (stage === "review") {
+      if (!results.length) {
+        return toolCall(request, "codemode", {
+          code: 'return await tools.workflow_review_agents({tasks:[{role:"review-finder", handoff:"A"}]});',
+        });
+      }
+      if (results.length === 1) {
+        return toolCall(request, "codemode", {
+          code: 'return await tools.workflow_review_agents({tasks:[{role:"review-verifier", handoff:"Verify"}]});',
+        });
+      }
+      const report = ".ai/quality/review-20261201-000001.md";
+      return toolCall(request, "codemode", {
+        code: codeWrite(report, "## 结论\nReviewed\n\n## Fixes\nNone") +
+          `return await tools.workflow_checkpoint({outcome:"completed", report:${JSON.stringify(report)}});`,
+      });
+    }
+    if (stage === "revalidate") {
+      if (acceptCallsInRevalidate < 2) {
+        acceptCallsInRevalidate += 1;
+        return toolCall(request, "codemode", {
+          code: 'return await tools.workflow_agent({kind:"accept", handoff:"Revalidate .ai/check.log."});',
+        });
+      }
+      if (acceptCallsInRevalidate === 2) {
+        acceptCallsInRevalidate += 1;
+        // 3rd accept call in revalidate must be rejected by the 2-round cap; catch it and checkpoint with the 2nd report.
+        const report = last.match(/\.ai\/quality\/[\w.-]+\.md/)?.[0];
+        assert.ok(report, last);
+        const state = {
+          feature: id, current_phase: null, active_phases: ["implementation"],
+          sources: { design: { documents: [`.ai/design/${id}.md`] } },
+          phases: { implementation: { status: "completed", tasks: {
+            dev: { status: "completed", evidence: [".ai/check.log"] },
+            accept: { status: "completed", evidence: [report] },
+          } } },
+        };
+        return toolCall(request, "codemode", {
+          code: `let capErr = ""; try { await tools.workflow_agent({kind:"accept", handoff:"3rd round"}); } catch (e) { capErr = String(e); } ${codeWrite(`.ai/super-run/${id}/.state.json`, JSON.stringify(state))} return capErr;`,
+        });
+      }
+      assert.match(last, /maximum of 2 rounds/);
+      sawCapError = true;
+      return toolCall(request, "codemode", { code: checkpoint });
+    }
+    if (stage === "push") {
+      if (!results.length) {
+        // Edit source during push prep (e.g., comment audit) and push directly without revalidation.
+        return toolCall(request, "codemode", {
+          code: codeWrite("app.txt", "simplified v2 (comment cleaned)") +
+            'return await tools.workflow_push({message:"feat: cap smoke"});',
+        });
+      }
+      assert.match(last, /confirmed remote commit/);
+      return toolCall(request, "codemode", { code: checkpoint });
+    }
+    assert.fail(`Unexpected stage ${stage}`);
+  }, {
+    [`project/.ai/decision/${id}.md`]: "# Cap smoke\n\n- **结论**: Proceed\n",
+    [`project/.ai/prd/core/${id}.md`]: "# Cap PRD\n",
+    [`project/.ai/design/${id}.md`]: "Design complete",
+  });
+
+  const client = project.open();
+  client.send({ type: "prompt", message: `/workflow ${id}` });
+  await client.next((event) => {
+    if (isUI("notify")(event) && event.message.includes("paused")) assert.fail(`Unexpected pause: ${event.message}`);
+    return notice("passed local acceptance")(event);
+  });
+  await client.close();
+
+  assert.equal(sawCapError, true, "expected 3rd revalidate acceptance to be rejected");
+  assert.deepEqual(stages, ["design", "implementation", "simplify", "review", "revalidate", "push"]);
+  assert.equal(await readFile(join(project.project, "app.txt"), "utf8"), "simplified v2 (comment cleaned)");
+  assert.equal(git(project.project, "rev-parse", "HEAD"), git(project.project, "ls-remote", "origin", "refs/heads/main").split(/\s+/)[0]);
 });

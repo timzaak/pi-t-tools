@@ -1,11 +1,13 @@
 import {
   createAgentSession, createCodemodeExtension, createMcpExtension, DefaultResourceLoader,
-  getAgentDir, SessionManager, SettingsManager, type ExtensionAPI, type ExtensionContext, type ExtensionFactory,
+  getAgentDir, SessionManager, SettingsManager,
+  type AgentSessionEvent, type ExtensionAPI, type ExtensionContext, type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
 import type { Selection } from "./workflow-models.ts";
 
 export async function runStageSession(
   pi: ExtensionAPI, ctx: ExtensionContext, extension: ExtensionFactory, prompt: string, selection: Selection, signal: AbortSignal,
+  onEvent?: (event: AgentSessionEvent) => void,
 ) {
   const agentDir = getAgentDir();
   const settingsManager = SettingsManager.inMemory(pi.getSettings(), { projectTrusted: ctx.isProjectTrusted() });
@@ -29,6 +31,7 @@ export async function runStageSession(
   });
   const abort = () => { void session.abort(); };
   signal.addEventListener("abort", abort, { once: true });
+  const unsubscribe = onEvent ? session.subscribe(onEvent) : undefined;
   try {
     await session.bindExtensions({ uiContext: ctx.ui, mode: ctx.mode });
     signal.throwIfAborted();
@@ -39,6 +42,7 @@ export async function runStageSession(
     const last = session.messages.at(-1);
     if (last?.role === "assistant" && last.stopReason === "error") throw new Error(last.errorMessage || "The stage model request failed.");
   } finally {
+    unsubscribe?.();
     signal.removeEventListener("abort", abort);
     try {
       await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });

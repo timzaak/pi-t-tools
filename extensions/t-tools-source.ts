@@ -10,6 +10,11 @@ export function parseJson(text: string, label: string): any {
   }
 }
 
+/** Single error-to-text policy shared by every workflow/t-tool error exit. */
+export function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 /** Shared identifier grammar for t-tools phases, roles and modules. */
 export const slugPattern = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 

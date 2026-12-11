@@ -5,9 +5,12 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { Selection } from "./workflow-models.ts";
 
+export type StageSession = Awaited<ReturnType<typeof createAgentSession>>["session"];
+
 export async function runStageSession(
   pi: ExtensionAPI, ctx: ExtensionContext, extension: ExtensionFactory, prompt: string, selection: Selection, signal: AbortSignal,
   onEvent?: (event: AgentSessionEvent) => void,
+  onSession?: (session: StageSession | undefined) => void,
 ) {
   const agentDir = getAgentDir();
   const settingsManager = SettingsManager.inMemory(pi.getSettings(), { projectTrusted: ctx.isProjectTrusted() });
@@ -32,6 +35,7 @@ export async function runStageSession(
   const abort = () => { void session.abort(); };
   signal.addEventListener("abort", abort, { once: true });
   const unsubscribe = onEvent ? session.subscribe(onEvent) : undefined;
+  onSession?.(session);
   try {
     await session.bindExtensions({ uiContext: ctx.ui, mode: ctx.mode });
     signal.throwIfAborted();
@@ -42,6 +46,7 @@ export async function runStageSession(
     const last = session.messages.at(-1);
     if (last?.role === "assistant" && last.stopReason === "error") throw new Error(last.errorMessage || "The stage model request failed.");
   } finally {
+    onSession?.(undefined);
     unsubscribe?.();
     signal.removeEventListener("abort", abort);
     try {

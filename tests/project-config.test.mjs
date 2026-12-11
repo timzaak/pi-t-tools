@@ -170,7 +170,7 @@ test("loadProjectConfig rejects forbidden protocol overrides, invalid schema, an
 test("this repository uses .agents/t-tools.json and has no legacy routing copies", async () => {
   const raw = JSON.parse(await readFile(join(packageRoot, ".agents", "t-tools.json"), "utf8"));
   assert.equal(raw.$schema_version, 1);
-  assert.deepEqual(raw.domains, ["core", "product", "pi"]);
+  assert.deepEqual(raw.domains, ["core", "product"]);
 
   for (const legacy of [".agents/skills/t-tool/SKILL.md", ".claude/skills/t-tool/SKILL.md", ".agents/guides/index.md"]) {
     await assert.rejects(access(join(packageRoot, legacy)), { code: "ENOENT" }, `legacy artifact should be removed: ${legacy}`);
@@ -185,6 +185,4 @@ test("this repository uses .agents/t-tools.json and has no legacy routing copies
   const resolved = await loadProjectConfig(packageRoot, source.root);
   assert.ok(resolved);
   assert.deepEqual(resolved.warnings, []);
-  assert.ok(resolved.guides.pi.length >= 5);
-  assert.ok(resolved.protocols.pi.length >= 1);
 });

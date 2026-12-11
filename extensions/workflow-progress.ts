@@ -23,13 +23,21 @@ type SubagentState = {
   endedAt?: number;
 };
 
-function truncate(text: string, max: number): string {
-  const clean = text.replace(/\s+/g, " ").trim();
-  if (clean.length <= max) return clean;
-  let cut = clean.slice(0, Math.max(0, max - 1));
+function compactWhitespace(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+/** Raw length cap with surrogate-safe cutting; for callers that must not alter the text content. */
+export function capText(text: string, max: number): string {
+  if (text.length <= max) return text;
+  let cut = text.slice(0, Math.max(0, max - 1));
   // Do not end on an orphaned high surrogate; astral characters would render as replacement chars.
   if (/[\uD800-\uDBFF]$/.test(cut)) cut = cut.slice(0, -1);
   return `${cut}…`;
+}
+
+function truncate(text: string, max: number): string {
+  return capText(compactWhitespace(text), max);
 }
 
 function formatDuration(ms: number): string {
@@ -45,40 +53,45 @@ function formatShortDuration(ms?: number): string {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
+/** One capped summary per tool event: realistic commands and paths stay intact, pasted dumps cannot flood the widget. */
 export function summarizeToolCall(toolName: string, args: unknown): string {
+  return truncate(summarizeToolCallParts(toolName, args), 240);
+}
+
+function summarizeToolCallParts(toolName: string, args: unknown): string {
   const input = typeof args === "object" && args !== null ? args as Record<string, unknown> : undefined;
   switch (toolName) {
     case "read":
     case "write":
     case "edit": {
-      const path = typeof input?.path === "string" ? input.path : undefined;
-      return path ? `${toolName} ${truncate(path, 52)}` : toolName;
+      const path = typeof input?.path === "string" ? compactWhitespace(input.path) : undefined;
+      return path ? `${toolName} ${path}` : toolName;
     }
     case "grep": {
-      const pattern = typeof input?.pattern === "string" ? input.pattern : undefined;
-      const path = typeof input?.path === "string" ? input.path : undefined;
-      if (pattern && path) return `grep ${truncate(pattern, 24)} in ${truncate(path, 26)}`;
-      return pattern ? `grep ${truncate(pattern, 48)}` : "grep";
+      const pattern = typeof input?.pattern === "string" ? compactWhitespace(input.pattern) : undefined;
+      const path = typeof input?.path === "string" ? compactWhitespace(input.path) : undefined;
+      if (pattern && path) return `grep ${pattern} in ${path}`;
+      return pattern ? `grep ${pattern}` : "grep";
     }
     case "find":
     case "ls": {
-      const target = typeof input?.pattern === "string" ? input.pattern
-        : typeof input?.path === "string" ? input.path : undefined;
-      return target ? `${toolName} ${truncate(target, 52)}` : toolName;
+      const target = typeof input?.pattern === "string" ? compactWhitespace(input.pattern)
+        : typeof input?.path === "string" ? compactWhitespace(input.path) : undefined;
+      return target ? `${toolName} ${target}` : toolName;
     }
     case "bash": {
-      const command = typeof input?.command === "string" ? input.command : undefined;
-      return command ? `bash ${truncate(command, 52)}` : "bash";
+      const command = typeof input?.command === "string" ? compactWhitespace(input.command) : undefined;
+      return command ? `bash ${command}` : "bash";
     }
     case "codemode": {
       const code = typeof input?.code === "string" ? input.code : "";
       const calls = [...code.matchAll(/\btools\.([a-zA-Z0-9_]+)\s*\(/g)].map((m) => m[1]);
       if (calls.length) {
         const unique = [...new Set(calls)];
-        return `codemode → ${truncate(unique.join(", "), 48)}`;
+        return `codemode → ${unique.join(", ")}`;
       }
       const firstLine = code.split(/\r?\n/).find((line) => line.trim() && !line.trim().startsWith("//"));
-      return firstLine ? `codemode: ${truncate(firstLine, 48)}` : "codemode";
+      return firstLine ? `codemode: ${compactWhitespace(firstLine)}` : "codemode";
     }
     case "workflow_agent": {
       const kind = typeof input?.kind === "string" ? input.kind : "agent";
@@ -94,15 +107,15 @@ export function summarizeToolCall(toolName: string, args: unknown): string {
       return outcome ? `workflow_checkpoint (${outcome})` : "workflow_checkpoint";
     }
     case "workflow_ask": {
-      const question = typeof input?.question === "string" ? input.question : "";
-      return question ? `workflow_ask: ${truncate(question, 42)}` : "workflow_ask";
+      const question = typeof input?.question === "string" ? compactWhitespace(input.question) : "";
+      return question ? `workflow_ask: ${question}` : "workflow_ask";
     }
     case "workflow_push":
       return "workflow_push";
     case "workflow_submit":
       return "workflow_submit";
     default:
-      return truncate(toolName, 56);
+      return compactWhitespace(toolName);
   }
 }
 
@@ -167,6 +180,13 @@ export class WorkflowProgress {
   setResumed() {
     this.status = "running";
     this.activity = "Answer received, resuming stage...";
+    this.renderNow();
+  }
+
+  /** Surface a mid-run user note in the widget without clobbering an open question. */
+  userNote(text: string) {
+    if (this.status !== "waiting") this.activity = `User guidance: ${truncate(text, 48)}`;
+    this.pushRecent(`✎ guidance ${truncate(text, 28)}`);
     this.renderNow();
   }
 

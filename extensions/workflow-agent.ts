@@ -10,6 +10,7 @@ import { formatProjectConfigPrompt, type ProjectConfig, type ProjectConfigFilter
 import { isFile, message, slugPattern, toPosix } from "./t-tools-source.ts";
 import { formatSelection, type Selection } from "./workflow-models.ts";
 import type { WorkflowProgress } from "./workflow-progress.ts";
+import type { StageSession } from "./workflow-session.ts";
 import { Value } from "typebox/value";
 
 const string = Type.String({ minLength: 1 });
@@ -86,7 +87,7 @@ async function runWorker<S extends TSchema>(
   if (!slugPattern.test(role)) throw new Error(`Invalid workflow role name: ${role}.`);
   signal?.throwIfAborted();
   const handle = progress?.startSubagent({ label: label ?? role, model: formatSelection(selection) || undefined });
-  let session: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
+  let session: StageSession | undefined;
   let unsubscribe: (() => void) | undefined;
   const abort = () => { void session?.abort(); };
   try {

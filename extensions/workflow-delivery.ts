@@ -79,17 +79,6 @@ async function recoveryPath(pi: ExtensionAPI, run: Project, session: string, sig
   return resolve(run.cwd, await git(pi, run.cwd, ["rev-parse", "--git-path", `t-tools-push-ci/${session}-push.json`], signal));
 }
 
-export async function pushRecoveryFingerprint(pi: ExtensionAPI, run: Project, session: string, signal?: AbortSignal) {
-  const path = await recoveryPath(pi, run, session, signal);
-  const content = await readFile(path, { encoding: "utf8", signal }).catch((error: NodeJS.ErrnoException) => {
-    if (error.code !== "ENOENT") throw error;
-  });
-  if (content === undefined) return;
-  const record = parseJson(content, "The t-push recovery record");
-  if (!fingerprintPattern.test(record?.fingerprint)) throw new Error("The t-push recovery record has no valid fingerprint.");
-  return record.fingerprint as string;
-}
-
 export async function pushVerifiedChanges(
   pi: ExtensionAPI, run: Project, session: string, message: string, fingerprint: string, signal?: AbortSignal,
 ) {

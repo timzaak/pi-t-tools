@@ -1,10 +1,9 @@
 {
   "$schema_version": 1,
-  "source_revision": "918aa0a51cad",
+  "source_revision": "fff55e021f68",
   "domains": [
     "core",
-    "product",
-    "pi"
+    "product"
   ],
   "guides": {
     "core": [
@@ -29,28 +28,6 @@
       {
         "path": "source:guides/product/prd-governance.md",
         "when": "需求转正或治理前"
-      }
-    ],
-    "pi": [
-      {
-        "path": "source:guides/pi/index.md",
-        "when": "pi 资源交付与门禁导航"
-      },
-      {
-        "path": "source:guides/pi/development.md",
-        "when": "开发 extension/skill/package 前"
-      },
-      {
-        "path": "source:guides/pi/testing.md",
-        "when": "规划或执行 pi 测试/冒烟前"
-      },
-      {
-        "path": "source:guides/pi/validation.md",
-        "when": "执行 pi 验证门禁前"
-      },
-      {
-        "path": "source:guides/pi/quality.md",
-        "when": "pi 验收与质量审查前"
       }
     ]
   },
@@ -135,12 +112,6 @@
       {
         "path": "source:protocols/doc-anchor-contract.md",
         "when": "校验文档锚点前"
-      }
-    ],
-    "pi": [
-      {
-        "path": "source:protocols/pi-project-contract.md",
-        "when": "识别 pi 形态与交付门禁前"
       }
     ]
   },

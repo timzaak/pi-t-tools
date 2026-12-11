@@ -14,9 +14,9 @@
 /workflow csv-export 给报表列表增加 CSV 导出，沿用当前筛选条件
 ```
 
-阶段需要人工裁决时，问题出现在原 Pi 会话的选择菜单或文本框里，未作答会一直保留。用 `/workflow csv-export --pause` 暂停；之后重新打开原会话，运行 `/workflow csv-export` 就能恢复待答问题或当前阶段。前置阶段在 Pi 之外（`/t-tool` 或其它 agent）完成时按产物接管而不是重跑：不带目标运行 `/workflow csv-export` 会从该任务的 `.ai/` 产物推断当前阶段继续，只有磁盘上没有任何决策、PRD 或设计产物时才必须提供目标。
+阶段需要人工裁决时，问题出现在原 Pi 会话的选择菜单或文本框里，未作答会一直保留。运行期间直接输入的文本不会开启新对话轮次，而是作为追加指引注入正在运行的阶段会话，在下一回合边界生效，阶段消化后需重新过门禁。用 `/workflow csv-export --pause` 暂停；之后重新打开原会话，运行 `/workflow csv-export` 就能恢复待答问题或当前阶段。前置阶段在 Pi 之外（`/t-tool` 或其它 agent）完成时按产物接管而不是重跑：不带目标运行 `/workflow csv-export` 会从该任务的 `.ai/` 产物推断当前阶段继续，只有磁盘上没有任何决策、PRD 或设计产物时才必须提供目标。
 
-实现和测试由对应阶段完成，验收交给独立的只读会话，只读核查原始证据而不是重做一遍。全部实现阶段通过验收后，工作流依次运行 `t-simplify`、`t-review --fix` 和 `t-push`，推送到已配置的上游，然后才进入适用的 Demo 阶段（如 `web-demo`）。Demo 批次跳过 `t-review`，只运行 `t-simplify` 和 `t-push`。
+实现和测试由对应阶段完成，验收交给独立的只读会话，只读核查原始证据而不是重做一遍。每个实现阶段通过验收后，工作流依次运行 `t-simplify`、`t-review --fix` 和 `t-push`，推送到已配置的上游后再进入下一个适用阶段（如下一个实现阶段或 `web-demo`）。每个 Demo 阶段跳过 `t-review`，只运行 `t-simplify` 和 `t-push`。
 
 `/t-tool` 在当前会话调用配置源里的单个 skill 并透传原始参数，无参数时列出全部可用 skill：
 
@@ -98,7 +98,7 @@ Figma 素材转换所需的 `ffmpeg`、`ffprobe`、`svgo` 和 `kyz` 由 t-tools 
 
 模型引用使用 Pi 的 `provider/id` 格式，必须带 provider 前缀，可追加 `:thinking` 指定思考等级（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`）。可用模型以 Pi 中已登录或已配置凭据的为准，用 `/model` 查看列表。未写 `:thinking` 时沿用当前会话的思考等级。
 
-- `stages` 的键：`decision`、`research`、`prd`、`design`、`simplify`、`review`、`revalidate`、`push`，以及当前 t-tools 源协议里的交付阶段 id（如 `implementation`、`pi`、`web-demo`）。
+- `stages` 的键：`decision`、`research`、`prd`、`design`、`simplify`、`review`、`push`，以及当前 t-tools 源协议里的交付阶段 id（如 `backend`、`frontend`、`implementation`、`pi`、`web-demo`）。
 - `roles` 的键：`design`（模块设计起草）、`accept`（独立验收）、`simplify-reviewer`、`review-finder`、`review-verifier`，对应各阶段派发的只读子会话。
 - 解析顺序：`roles` 中该角色的配置，其次所在阶段在 `stages` 中的配置，再次 `default`，都没有时继承当前 Pi 会话的模型。
 
@@ -108,11 +108,11 @@ Figma 素材转换所需的 `ffmpeg`、`ffprobe`、`svgo` 和 `kyz` 由 t-tools 
 
 在启用了 Codemode 的 Pi 会话里给出任务 ID 和开发目标。目标只有全新任务才必须提供：会话内没有已保存的运行记录时，`/workflow <task-id>` 从该任务的决策、PRD 或设计产物接管，从推断出的阶段开始（decision、research、PRD 或 design，最深到设计），goal 缺省取产物标题。扩展从当前 `t-tools` 源的 `protocols/task-phase-execution.md` 解析适用阶段与角色，并在实现阶段与 Demo 阶段验收后自动提交并推送到当前分支已经配置的上游。推送使用目标项目的本地 CI。
 
-Pi 为立项、按需预研、PRD、技术设计、各交付阶段创建独立上下文，通过 `.ai/` 中的产物交接。设计阶段会在门禁中确认本次适用的交付阶段顺序（如 `implementation -> web-demo`，或仅做扩展包交付时的 `pi`）。需要人工裁决时，在原 Pi 会话的选择菜单或文本框里回答。模块设计、验收和代码审查可以派发给另外的只读子会话。
+Pi 为立项、按需预研、PRD、技术设计、各交付阶段创建独立上下文，通过 `.ai/` 中的产物交接。设计阶段会在门禁中确认本次适用的交付阶段顺序（如 `implementation -> web-demo`，或仅做扩展包交付时的 `pi`）。需要人工裁决时，在原 Pi 会话的选择菜单或文本框里回答；工作流运行期间输入的文本作为指引注入当前阶段会话（无活跃阶段会话时排队给下一阶段）。模块设计、验收和代码审查可以派发给另外的只读子会话。
 
-所有实现阶段完成实现、测试和独立验收后，统一依次运行 `t-simplify`、`t-review --fix` 和 `t-push`。如果验收后代码有变动、原证据失效，补跑受影响的验证并重新独立验收。远端确认提交后，按设计继续适用 Demo 阶段（如 `web-demo`）。Demo 阶段完成独立验收后，跳过 `t-review`，只运行 `t-simplify`（若有代码变动则先补跑回归并重新验收）和自动执行 `t-push`。目标项目应在 Git 中忽略本地 `.ai/` 草稿和证据。正式 PRD 发布通过下方入口单独触发。
+每个实现阶段完成实现、测试和独立验收后，各自依次运行 `t-simplify`、`t-review --fix`（读取前序 `t-simplify` 报告）和 `t-push`。远端确认提交后，按设计继续下一个适用阶段（下一个实现阶段或 `web-demo` 等 Demo 阶段）。Demo 阶段完成独立验收后，跳过 `t-review`，只运行 `t-simplify` 和自动执行 `t-push`。目标项目应在 Git 中忽略本地 `.ai/` 草稿和证据。正式 PRD 发布通过下方入口单独触发。
 
-运行 `/workflow <task-id> --pause` 可暂停。取消、退出或遇到阻塞后，重新打开原 Pi 会话运行 `/workflow <task-id>`，恢复待答问题或当前阶段。推送失败时保留 t-push 的恢复记录，重试使用同一次推送会话。
+运行期间输入文本会把指引推入正在运行的阶段，而不是开启独立对话轮次；按 Esc 或运行 `/workflow <task-id> --pause` 可暂停。取消、退出或遇到阻塞后，重新打开原 Pi 会话运行 `/workflow <task-id>`，恢复待答问题或当前阶段。推送失败时保留 t-push 的恢复记录，重试使用同一次推送会话。
 
 ## 手动调用阶段
 

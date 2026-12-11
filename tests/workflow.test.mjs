@@ -10,6 +10,7 @@ import { test } from "node:test";
 import { checkQualityReport } from "../extensions/workflow-delivery.ts";
 import { checkDeliveryPhase, inferAdoption, loadPhaseCatalog, validateActivePhases } from "../extensions/workflow-gates.ts";
 import { readModelConfig, resolveReference, selectModel, validateModelConfig } from "../extensions/workflow-models.ts";
+import { summarizeToolCall } from "../extensions/workflow-progress.ts";
 import { openPiClient, packageRoot } from "./pi-rpc.mjs";
 
 const checkpoint = 'return await tools.workflow_checkpoint({outcome:"completed"});';
@@ -359,7 +360,6 @@ test("real Pi isolates stages, resumes questions and interrupted push, and runs 
         }
         break;
       case "implementation":
-      case "revalidate":
       case "web-demo": {
         if (!results.length) {
           if (stage === "implementation") implementationRuns += 1;
@@ -481,7 +481,7 @@ test("real Pi isolates stages, resumes questions and interrupted push, and runs 
   assert.deepEqual(answers, ["custom scope", "Internal"]);
   assert.deepEqual(stageModels, {
     decision: "workflow-test", prd: "workflow-strong", design: "workflow-strong", implementation: "workflow-strong",
-    simplify: "workflow-strong", review: "workflow-strong", revalidate: "workflow-strong", push: "workflow-strong",
+    simplify: "workflow-strong", review: "workflow-strong", push: "workflow-strong",
     "web-demo": "workflow-strong",
   });
   assert.deepEqual(roleModels, {
@@ -490,10 +490,10 @@ test("real Pi isolates stages, resumes questions and interrupted push, and runs 
   });
   assert.deepEqual(stages, [
     "decision", "decision", "prd", "design", "design",
-    "implementation", "implementation", "simplify", "review", "review", "revalidate", "push", "push",
+    "implementation", "implementation", "simplify", "review", "review", "push", "push",
     "web-demo", "simplify", "push",
   ]);
-  assert.equal(reviewCount, 4);
+  assert.equal(reviewCount, 3);
   assert.equal(moduleRuns, 1);
   assert.equal(implementationRuns, 2);
   assert.equal(qualityRoles.filter((role) => role === "simplify-reviewer").length, 8);
@@ -504,6 +504,54 @@ test("real Pi isolates stages, resumes questions and interrupted push, and runs 
   const final = JSON.parse(await readFile(join(project.project, ".ai/super-run/smoke/.state.json"), "utf8"));
   const report = final.phases["web-demo"].tasks.accept.evidence[0];
   assert.equal(await readFile(join(project.project, report), "utf8"), "# Accepted fixture report");
+});
+
+test("real Pi steers typed guidance into the running stage and clears it once the stage passes", { timeout: 90_000 }, async (t) => {
+  const id = "notes";
+  let prdResolve;
+  const prdSeen = new Promise((resolve) => { prdResolve = resolve; });
+  let steeredSeen = false;
+  const project = await fixture(t, (request) => {
+    const { prompt, results } = stageTurn(request, id);
+    const stage = /stage ([a-z-]+)\./.exec(prompt)?.[1];
+    assert.ok(stage, prompt);
+    const last = results.at(-1) ?? "";
+    if (stage === "decision") {
+      if (last.includes("Gate passed") || last.includes("Script failed") || last.includes("Workflow paused")) {
+        return { content: "Stage turn finished." };
+      }
+      if (!results.length) {
+        return toolCall(request, "codemode", { code: 'return await tools.workflow_ask({question:"Which scope?",options:["Small","Large"]});' });
+      }
+      const steered = request.messages.filter((item) => item.role === "user").map(textOf)
+        .find((text) => text.includes("User guidance pushed mid-run"));
+      assert.ok(steered?.includes("keep the scope minimal"), "the typed guidance reaches the running stage session");
+      assert.match(last, /Small/);
+      steeredSeen = true;
+      return toolCall(request, "codemode", { code:
+        codeWrite(".ai/decision/notes.md", "- **结论**: Proceed") +
+        codeWrite(".ai/decision-log/notes.md", "Scope: Small") + checkpoint });
+    }
+    if (stage === "prd") {
+      assert.ok(steeredSeen);
+      assert.doesNotMatch(prompt, /User guidance queued mid-run/);
+      prdResolve();
+      return { content: "prd turn without checkpoint" };
+    }
+    throw new Error(`Unexpected stage: ${stage}`);
+  });
+
+  const client = project.open();
+  client.send({ type: "prompt", message: `/workflow ${id} Add a small change` });
+  const dialog = await client.next(isUI("select"));
+  assert.equal(dialog.title, "Which scope?");
+  // Queue the note while the stage session waits inside workflow_ask so the steer lands before the next model call.
+  client.send({ type: "prompt", message: "keep the scope minimal" });
+  await client.next(notice("Guidance pushed to stage decision"));
+  client.send({ type: "extension_ui_response", id: dialog.id, value: dialog.options[0] });
+  await prdSeen;
+  await client.next(notice("paused at prd"));
+  await client.close();
 });
 
 // Artifacts as if decision, PRD and design had run outside Pi (/t-tool or another agent).
@@ -602,13 +650,14 @@ test("real Pi prefers an explicit goal when adopting existing artifacts", { time
   assert.deepEqual(goals, ["Keep the exported columns"]);
 });
 
-test("real Pi supports dynamic multi-implementation phases and flutter-demo (simplify without review, then revalidate and push)", { timeout: 90_000 }, async (t) => {
+test("real Pi supports dynamic multi-implementation phases and flutter-demo (simplify without review, then push)", { timeout: 90_000 }, async (t) => {
   const stages = [];
   const acceptRoles = [];
   const designRoles = [];
-  const revalidatePhases = [];
+  const reviewSimplifyReports = [];
   let designAttempts = 0;
   let simplifyRuns = 0;
+  let reviewRuns = 0;
   let flutterDemoSawUpstream = false;
   const reports = {};
   const id = "flutter-app";
@@ -653,10 +702,12 @@ test("real Pi supports dynamic multi-implementation phases and flutter-demo (sim
 
     const stage = /stage ([a-z-]+)\./.exec(prompt)?.[1];
     assert.ok(stage, prompt);
-    const phaseArg = /--phase ([a-z-]+)/.exec(prompt)?.[1];
     if (!results.length) {
       stages.push(stage);
-      if (stage === "revalidate" && phaseArg) revalidatePhases.push(phaseArg);
+      if (stage === "review") {
+        const simplifyReport = /Preceding simplify report to read before reviewing: "([^"]+)"/.exec(prompt)?.[1];
+        if (simplifyReport) reviewSimplifyReports.push(simplifyReport);
+      }
     }
     const last = results.at(-1) ?? "";
     if (last.includes("Gate passed") || last.includes("Script failed") || last.includes("Workflow paused")) return { content: "Stage turn finished." };
@@ -684,9 +735,8 @@ test("real Pi supports dynamic multi-implementation phases and flutter-demo (sim
         break;
       case "backend":
       case "flutter":
-      case "flutter-demo":
-      case "revalidate": {
-        const currentPhase = stage === "revalidate" ? phaseArg : stage;
+      case "flutter-demo": {
+        const currentPhase = stage;
         if (!results.length) {
           const code = stage === "backend" ? codeWrite("api.txt", "backend v1")
             : stage === "flutter" ? codeWrite("lib.dart", "flutter v1")
@@ -729,13 +779,15 @@ test("real Pi supports dynamic multi-implementation phases and flutter-demo (sim
           break;
         }
         const report = `.ai/quality/simplify-20261201-10000${simplifyRuns}.md`;
-        const edit = simplifyRuns === 1 ? codeWrite("lib.dart", "flutter simplified") : codeWrite("patrol_test.dart", "demo simplified");
+        const edit = simplifyRuns === 2 ? codeWrite("lib.dart", "flutter simplified")
+          : simplifyRuns === 3 ? codeWrite("patrol_test.dart", "demo simplified") : "";
         script = edit + codeWrite(report, "## 结论\nCleaned up") +
           `return await tools.workflow_checkpoint({outcome:"completed", report:${JSON.stringify(report)}});`;
         break;
       }
       case "review": {
         if (!results.length) {
+          reviewRuns += 1;
           script = 'return await tools.workflow_review_agents({tasks:[{role:"review-finder",handoff:"Check"}]});';
           break;
         }
@@ -743,7 +795,7 @@ test("real Pi supports dynamic multi-implementation phases and flutter-demo (sim
           script = 'return await tools.workflow_review_agents({tasks:[{role:"review-verifier",handoff:"Verify"}]});';
           break;
         }
-        const report = ".ai/quality/review-20261201-100000.md";
+        const report = `.ai/quality/review-20261201-10000${reviewRuns}.md`;
         script = codeWrite(report, "## 结论\nReviewed\n\n## Fixes\nNone") +
           `return await tools.workflow_checkpoint({outcome:"completed", report:${JSON.stringify(report)}});`;
         break;
@@ -784,17 +836,21 @@ test("real Pi supports dynamic multi-implementation phases and flutter-demo (sim
   assert.deepEqual(designRoles, ["flutter-design", "flutter-design"]);
   assert.deepEqual(stages, [
     "decision", "prd", "design", "design",
-    "backend", "flutter", "simplify", "review", "revalidate", "revalidate", "push",
-    "flutter-demo", "simplify", "revalidate", "push",
+    "backend", "simplify", "review", "push",
+    "flutter", "simplify", "review", "push",
+    "flutter-demo", "simplify", "push",
   ]);
-  assert.deepEqual(revalidatePhases, ["backend", "flutter", "flutter-demo"]);
+  assert.deepEqual(reviewSimplifyReports, [
+    ".ai/quality/simplify-20261201-100001.md",
+    ".ai/quality/simplify-20261201-100002.md",
+  ]);
   assert.deepEqual(acceptRoles, [
-    "backend-accept", "flutter-accept",
-    "backend-accept", "flutter-accept",
-    "flutter-demo-accept", "flutter-demo-accept",
+    "backend-accept",
+    "flutter-accept",
+    "flutter-demo-accept",
   ]);
   assert.equal(flutterDemoSawUpstream, true);
-  assert.equal(git(project.project, "rev-list", "--count", "HEAD"), "3");
+  assert.equal(git(project.project, "rev-list", "--count", "HEAD"), "4");
   assert.equal(git(project.project, "rev-parse", "HEAD"), git(project.project, "ls-remote", "origin", "refs/heads/main").split(/\s+/)[0]);
 });
 
@@ -1248,11 +1304,17 @@ test("real Pi lists pre-run execution plan without Operation aborted and streams
   assert.equal(widgets.at(-1), undefined, "expected widget to be cleared when workflow pauses");
 });
 
-test("real Pi allows push-stage edits without revalidation and caps revalidate acceptance at 2 rounds", { timeout: 90_000 }, async (t) => {
+test("summarizeToolCall shows full bash commands and paths without ellipsis truncation", () => {
+  const longCmd = "cd C:/code/ai/cas-2 && uv run scripts/backend-test.py --filter test_user_attributes --verbose";
+  assert.equal(summarizeToolCall("bash", { command: longCmd }), `bash ${longCmd}`);
+  const longPath = "C:/code/ai/cas-2/services/backend/src/modules/user_attributes/service.py";
+  assert.equal(summarizeToolCall("read", { path: longPath }), `read ${longPath}`);
+});
+
+test("real Pi passes simplify report to review and pushes directly after quality and push-stage edits", { timeout: 90_000 }, async (t) => {
   const id = "cap-smoke";
   const stages = [];
-  let acceptCallsInRevalidate = 0;
-  let sawCapError = false;
+  let reviewSawSimplifyReport = false;
   let implementationReport;
   const project = await fixture(t, (request) => {
     const { prompt, results } = stageTurn(request, id);
@@ -1311,6 +1373,7 @@ test("real Pi allows push-stage edits without revalidation and caps revalidate a
     }
     if (stage === "review") {
       if (!results.length) {
+        reviewSawSimplifyReport = prompt.includes('Preceding simplify report to read before reviewing: ".ai/quality/simplify-20261201-000001.md"');
         return toolCall(request, "codemode", {
           code: 'return await tools.workflow_review_agents({tasks:[{role:"review-finder", handoff:"A"}]});',
         });
@@ -1326,37 +1389,9 @@ test("real Pi allows push-stage edits without revalidation and caps revalidate a
           `return await tools.workflow_checkpoint({outcome:"completed", report:${JSON.stringify(report)}});`,
       });
     }
-    if (stage === "revalidate") {
-      if (acceptCallsInRevalidate < 2) {
-        acceptCallsInRevalidate += 1;
-        return toolCall(request, "codemode", {
-          code: 'return await tools.workflow_agent({kind:"accept", handoff:"Revalidate .ai/check.log."});',
-        });
-      }
-      if (acceptCallsInRevalidate === 2) {
-        acceptCallsInRevalidate += 1;
-        // 3rd accept call in revalidate must be rejected by the 2-round cap; catch it and checkpoint with the 2nd report.
-        const report = last.match(/\.ai\/quality\/[\w.-]+\.md/)?.[0];
-        assert.ok(report, last);
-        const state = {
-          feature: id, current_phase: null, active_phases: ["implementation"],
-          sources: { design: { documents: [`.ai/design/${id}.md`] } },
-          phases: { implementation: { status: "completed", tasks: {
-            dev: { status: "completed", evidence: [".ai/check.log"] },
-            accept: { status: "completed", evidence: [report] },
-          } } },
-        };
-        return toolCall(request, "codemode", {
-          code: `let capErr = ""; try { await tools.workflow_agent({kind:"accept", handoff:"3rd round"}); } catch (e) { capErr = String(e); } ${codeWrite(`.ai/super-run/${id}/.state.json`, JSON.stringify(state))} return capErr;`,
-        });
-      }
-      assert.match(last, /maximum of 2 rounds/);
-      sawCapError = true;
-      return toolCall(request, "codemode", { code: checkpoint });
-    }
     if (stage === "push") {
       if (!results.length) {
-        // Edit source during push prep (e.g., comment audit) and push directly without revalidation.
+        // Edit source during push prep (e.g., comment audit) and push directly.
         return toolCall(request, "codemode", {
           code: codeWrite("app.txt", "simplified v2 (comment cleaned)") +
             'return await tools.workflow_push({message:"feat: cap smoke"});',
@@ -1380,8 +1415,8 @@ test("real Pi allows push-stage edits without revalidation and caps revalidate a
   });
   await client.close();
 
-  assert.equal(sawCapError, true, "expected 3rd revalidate acceptance to be rejected");
-  assert.deepEqual(stages, ["design", "implementation", "simplify", "review", "revalidate", "push"]);
+  assert.equal(reviewSawSimplifyReport, true, "expected review stage prompt to include the preceding simplify report path");
+  assert.deepEqual(stages, ["design", "implementation", "simplify", "review", "push"]);
   assert.equal(await readFile(join(project.project, "app.txt"), "utf8"), "simplified v2 (comment cleaned)");
   assert.equal(git(project.project, "rev-parse", "HEAD"), git(project.project, "ls-remote", "origin", "refs/heads/main").split(/\s+/)[0]);
 });

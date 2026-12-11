@@ -476,7 +476,8 @@ test("real Pi isolates stages, resumes questions and interrupted push, and runs 
   await client.close();
   client = project.open();
   client.send({ type: "prompt", message: "/workflow smoke" });
-  await client.next(notice("passed local acceptance"));
+  const finished = await client.next(notice("passed local acceptance"));
+  assert.ok(finished.message.includes(` and pushed ${git(project.project, "rev-parse", "HEAD")}.`), finished.message);
 
   assert.deepEqual(answers, ["custom scope", "Internal"]);
   assert.deepEqual(stageModels, {

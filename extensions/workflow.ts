@@ -557,7 +557,8 @@ export function registerWorkflow(pi: ExtensionAPI) {
         next = "push";
       } else if (stage === "push") {
         updates.pushSession = undefined;
-        updates.pushedCommit = undefined;
+        // A finished run is terminal; keep pushedCommit so its completion notice can report it.
+        if (result.next) updates.pushedCommit = undefined;
         updates.deliveryPhase = undefined;
         updates.deliveryBatch = undefined;
         updates.simplifyReport = undefined;

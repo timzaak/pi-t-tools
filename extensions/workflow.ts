@@ -177,9 +177,109 @@ function stagePrompt(run: Run, catalog: PhaseCatalog, projectConfig?: ProjectCon
   ].join("\n\n");
 }
 
+function formatWorkflowPlan(
+  run: Run,
+  mode: "new" | "adopted" | "resumed",
+  ctx: ExtensionContext,
+  config: ModelConfig,
+  catalog: PhaseCatalog,
+): string {
+  const modeLabel = mode === "adopted" ? "adopted from existing .ai artifacts"
+    : mode === "resumed" ? "resumed from saved session" : "new run";
+  const modelTag = (stageName: string) => {
+    const selection = selectModel(ctx, config, stageName) ?? { model: ctx.model, thinkingLevel: ctx.thinkingLevel };
+    const label = formatSelection(selection);
+    return label ? ` [${label}]` : "";
+  };
+  const steps: string[] = [];
+  const pushPreDelivery = (from: "decision" | "research" | "prd" | "design") => {
+    const pre: Array<{ stage: "decision" | "research" | "prd" | "design"; detail: string }> = [
+      ...(from === "research" ? [{ stage: "research" as const, detail: "`research` (`t-tech-research`) — Technical Research" }] : []),
+      { stage: "decision", detail: "`decision` (`t-decision`) — Decision Brief (routes to `research` if needed, or `prd`)" },
+      { stage: "prd", detail: "`prd` (`t-prd`) — PRD" },
+      { stage: "design", detail: "`design` (`t-design`) — Design & confirm delivery phases" },
+    ];
+    const startIdx = pre.findIndex((item) => item.stage === from);
+    for (const item of pre.slice(Math.max(0, startIdx))) {
+      steps.push(`${item.detail}${modelTag(item.stage)}`);
+    }
+    const implList = catalog.implementation.length ? catalog.implementation.join(", ") : catalog.supported.join(", ");
+    steps.push(`Implementation phases (confirmed by \`design\` from: ${implList}): \`t-super-run\` + independent acceptance`);
+    steps.push(
+      `\`simplify\` (\`t-simplify\`)${modelTag("simplify")} → \`review\` (\`t-review --fix\`)${modelTag("review")} → \`push\` (\`t-push\`)${modelTag("push")} (revalidates if quality edits change code, max ${maxRevalidateRounds} rounds/phase)`,
+    );
+    if (catalog.demo.length) {
+      steps.push(
+        `Demo phases (if applicable, from: ${catalog.demo.join(", ")}): \`t-super-run\` + independent acceptance → \`simplify\` → \`push\``,
+      );
+    }
+  };
+  const pushDemoBatch = (demoPhases: Phase[], startIndex = 0) => {
+    for (const phase of demoPhases.slice(startIndex)) {
+      steps.push(`\`${phase}\` (\`t-super-run --phase ${phase}\` + independent acceptance)${modelTag(phase)}`);
+    }
+    if (demoPhases.length) {
+      steps.push(
+        `\`simplify\` (\`t-simplify\`)${modelTag("simplify")} → \`push\` (\`t-push\`)${modelTag("push")} (demo batch, skips \`review\`; revalidates if changed)`,
+      );
+    }
+  };
+
+  if (run.stage === "decision" || run.stage === "research" || run.stage === "prd" || run.stage === "design") {
+    pushPreDelivery(run.stage);
+  } else {
+    const activePhases = resolveActivePhases(run, catalog);
+    const implPhases = batchPhases(activePhases, "implementation", catalog);
+    const demoPhases = batchPhases(activePhases, "demo", catalog);
+    if (isDeliveryStage(run.stage, catalog)) {
+      if (isDemoPhase(catalog, run.stage)) {
+        const idx = Math.max(0, demoPhases.indexOf(run.stage));
+        pushDemoBatch(demoPhases, idx);
+      } else {
+        const idx = Math.max(0, implPhases.indexOf(run.stage));
+        for (const phase of implPhases.slice(idx)) {
+          steps.push(`\`${phase}\` (\`t-super-run --phase ${phase}\` + independent acceptance)${modelTag(phase)}`);
+        }
+        steps.push(
+          `\`simplify\` (\`t-simplify\`)${modelTag("simplify")} → \`review\` (\`t-review --fix\`)${modelTag("review")} → \`push\` (\`t-push\`)${modelTag("push")} (revalidates if quality edits change code, max ${maxRevalidateRounds} rounds/phase)`,
+        );
+        pushDemoBatch(demoPhases);
+      }
+    } else {
+      const batch = run.deliveryBatch ?? "implementation";
+      if (run.stage === "simplify") {
+        steps.push(`\`simplify\` (\`t-simplify\`)${modelTag("simplify")}`);
+        if (batch === "implementation") steps.push(`\`review\` (\`t-review --fix\`)${modelTag("review")}`);
+        steps.push(`\`push\` (\`t-push\`)${modelTag("push")} (revalidates first if quality edits change code)`);
+      } else if (run.stage === "review") {
+        steps.push(`\`review\` (\`t-review --fix\`)${modelTag("review")}`);
+        steps.push(`\`push\` (\`t-push\`)${modelTag("push")} (revalidates first if quality edits change code)`);
+      } else if (run.stage === "revalidate") {
+        const queue = run.revalidateQueue?.length ? run.revalidateQueue : [targetPhaseOf(run, catalog)].filter(Boolean);
+        steps.push(`\`revalidate\` (\`t-super-run\` for ${queue.join(", ")}, max ${maxRevalidateRounds} rounds/phase)${modelTag("revalidate")}`);
+        steps.push(`\`push\` (\`t-push\`)${modelTag("push")}`);
+      } else if (run.stage === "push") {
+        steps.push(`\`push\` (\`t-push\`)${modelTag("push")}`);
+      }
+      if (batch === "implementation") pushDemoBatch(demoPhases);
+    }
+  }
+
+  return [
+    `Workflow \`${run.id}\` (${modeLabel})`,
+    `Goal: ${run.goal}`,
+    ...(run.pending ? [`Pending decision: ${run.pending.question}`] : []),
+    "",
+    `Planned execution from \`${run.stage}\`:`,
+    ...steps.map((step, index) => `${index + 1}. ${step}`),
+    "",
+    "Stages run in isolated sessions; live progress is shown below (press Esc to pause).",
+  ].join("\n");
+}
+
 export function registerWorkflow(pi: ExtensionAPI) {
   let active: { run: Run; controller: AbortController; task: Promise<void> } | undefined;
-  let anchor: { prompt: string; done: () => void } | undefined;
+  let anchor: { prompt: string; plan: string; aborted: boolean; done: () => void } | undefined;
 
   function save(run: Run, updates: Partial<Run>) {
     const snapshot = { ...run, ...updates };
@@ -592,6 +692,8 @@ export function registerWorkflow(pi: ExtensionAPI) {
         const sessionFile = ctx.sessionManager.getSessionFile();
         const needsAnchor = sessionFile && !await isFile(sessionFile);
         if (active || !ctx.isIdle()) throw new Error("Wait for the current Pi turn or workflow before starting another.");
+        const mode = saved ? "resumed" : adopted ? "adopted" : "new";
+        const plan = formatWorkflowPlan(run, mode, ctx, config, catalog);
         if (adopted) {
           ctx.ui.notify(`Workflow ${id} adopted at stage ${adopted.stage} from existing .ai artifacts.`, "info");
         }
@@ -607,7 +709,7 @@ export function registerWorkflow(pi: ExtensionAPI) {
             // Pi persists custom entries only after the parent session has a conversation message.
             progress.startAnchor(run.stage);
             await new Promise<void>((resolve, reject) => {
-              const prompt = `Start workflow ${id} (session anchor; parent turn aborts automatically while stages run in isolated sessions).`;
+              const prompt = `Start workflow ${id}.`;
               const cleanup = () => {
                 clearTimeout(timer);
                 controller.signal.removeEventListener("abort", stop);
@@ -616,7 +718,7 @@ export function registerWorkflow(pi: ExtensionAPI) {
               const stop = () => { cleanup(); reject(controller.signal.reason); };
               const timer = setTimeout(() => { cleanup(); reject(new Error("Pi could not start a persistent session. Check the selected model and login.")); }, 15_000);
               controller.signal.addEventListener("abort", stop, { once: true });
-              anchor = { prompt, done: () => { cleanup(); resolve(); } };
+              anchor = { prompt, plan, aborted: false, done: () => { cleanup(); resolve(); } };
               try {
                 controller.signal.throwIfAborted();
                 pi.sendUserMessage(prompt);
@@ -625,10 +727,8 @@ export function registerWorkflow(pi: ExtensionAPI) {
                 reject(error);
               }
             });
-            ctx.ui.notify(
-              `Workflow ${id} started at stage ${run.stage} in isolated sessions (the aborted anchor turn above only initializes session persistence; live progress is shown below, press Esc to pause).`,
-              "info",
-            );
+          } else {
+            pi.sendMessage({ customType: "t-tools-workflow-plan", content: plan, display: true });
           }
           await runWorkflow(run, ctx, controller.signal, config, catalog, progress, projectConfig);
         }).catch((error: unknown) => {
@@ -660,10 +760,24 @@ export function registerWorkflow(pi: ExtensionAPI) {
   });
 
   pi.on("message_end", (event, ctx) => {
-    if (!anchor || event.message.role !== "user") return;
-    const { content } = event.message;
-    if (content === anchor.prompt || (Array.isArray(content) && content.some((part) => part.type === "text" && part.text === anchor?.prompt))) {
-      ctx.abort();
+    if (!anchor) return;
+    if (event.message.role === "user") {
+      const { content } = event.message;
+      if (content === anchor.prompt || (Array.isArray(content) && content.some((part) => part.type === "text" && part.text === anchor?.prompt))) {
+        anchor.aborted = true;
+        ctx.abort();
+      }
+      return;
+    }
+    if (anchor.aborted && event.message.role === "assistant" && event.message.stopReason === "aborted") {
+      return {
+        message: {
+          ...event.message,
+          stopReason: "stop" as const,
+          errorMessage: undefined,
+          content: [{ type: "text" as const, text: anchor.plan }],
+        },
+      };
     }
   });
   pi.on("agent_settled", () => { anchor?.done(); });

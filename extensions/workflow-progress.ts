@@ -133,7 +133,7 @@ export class WorkflowProgress {
     this.stage = stage;
     this.status = "starting";
     this.stageStartedAt = Date.now();
-    this.activity = "Initializing Pi session anchor (parent turn aborts automatically)...";
+    this.activity = "Initializing Pi session...";
     this.ensureTimer();
     this.renderNow();
   }

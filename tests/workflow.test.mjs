@@ -1178,7 +1178,7 @@ test("inferAdoption reads multi-line titles and requires an unambiguous PRD draf
   assert.deepEqual(await inferAdoption(cwd, "smoke"), { stage: "prd", goal: "First draft", researched: false });
 });
 
-test("real Pi explains the anchor turn and streams live stage and subagent progress via widget", { timeout: 90_000 }, async (t) => {
+test("real Pi lists pre-run execution plan without Operation aborted and streams live stage and subagent progress", { timeout: 90_000 }, async (t) => {
   const id = "progress-smoke";
   const project = await fixture(t, (request) => {
     const { prompt, results } = stageTurn(request, id);
@@ -1212,21 +1212,36 @@ test("real Pi explains the anchor turn and streams live stage and subagent progr
 
   const client = project.open();
   const widgets = [];
-  let sawAnchorNotice = false;
+  const abortedAssistants = [];
+  let anchorPlan = "";
+  let resumedPlan = "";
   client.send({ type: "prompt", message: `/workflow ${id}` });
   await client.next((event) => {
-    if (event.type === "extension_ui_request" && event.method === "notify" &&
-        event.message?.includes("aborted anchor turn above only initializes session persistence")) {
-      sawAnchorNotice = true;
+    if (event.type === "message_end" && event.message?.role === "assistant") {
+      if (event.message.stopReason === "aborted") abortedAssistants.push(event.message);
+      else anchorPlan = textOf(event.message);
     }
     if (event.type === "extension_ui_request" && event.method === "setWidget" && event.widgetKey === "t-tools-workflow") {
       widgets.push(event.widgetLines);
     }
     return notice("paused at design")(event);
   });
+
+  // Resuming in the already-persisted session should emit the pre-run plan as a display custom message.
+  client.send({ type: "prompt", message: `/workflow ${id}` });
+  await client.next((event) => {
+    if (event.type === "message_end" && event.message?.role === "custom" && event.message.customType === "t-tools-workflow-plan") {
+      resumedPlan = textOf(event.message);
+    }
+    return notice("paused at design")(event);
+  });
   await client.close();
 
-  assert.equal(sawAnchorNotice, true, "expected startup notice explaining the aborted anchor turn");
+  assert.equal(abortedAssistants.length, 0, "anchor turn must not emit an aborted assistant message");
+  assert.ok(anchorPlan.includes(`Workflow \`${id}\` (adopted from existing .ai artifacts)`), `missing adopted header: ${anchorPlan}`);
+  assert.ok(anchorPlan.includes("Planned execution from `design`:"), `missing plan section: ${anchorPlan}`);
+  assert.ok(anchorPlan.includes("`design` (`t-design`)") && anchorPlan.includes("`simplify` (`t-simplify`)") && anchorPlan.includes("`push` (`t-push`)"), `missing planned stages: ${anchorPlan}`);
+  assert.ok(resumedPlan.includes(`Workflow \`${id}\` (resumed from saved session)`), `missing resumed plan: ${resumedPlan}`);
   const joined = widgets.filter(Array.isArray).map((lines) => lines.join("\n"));
   assert.ok(joined.some((text) => text.includes(`Workflow ${id} · design · running`)), `missing stage widget: ${joined.join("\n---\n")}`);
   assert.ok(joined.some((text) => text.includes("Subagents (") && text.includes("project-design (api)")), `missing subagent widget: ${joined.join("\n---\n")}`);

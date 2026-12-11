@@ -118,10 +118,40 @@
   "custom": {
     "guides": {
       "overrides": {},
-      "append": {}
+      "append": {
+        "pi": [
+          {
+            "path": "source:templates/project-profiles/pi-agent/files/guides/pi/index.md",
+            "when": "pi extension、skill、prompt/theme 或包清单的交付、修改与 pi 门禁判定前，先经规范入口定位对应页面"
+          },
+          {
+            "path": "source:templates/project-profiles/pi-agent/files/guides/pi/development.md",
+            "when": "新建 pi extension 包或修改包布局、扩展工厂、工具/命令/事件、provider、MCP、权限与打包分发前"
+          },
+          {
+            "path": "source:templates/project-profiles/pi-agent/files/guides/pi/testing.md",
+            "when": "规划或编写 Vitest 测试、运行时冒烟证据与 /reload 开发循环前"
+          },
+          {
+            "path": "source:templates/project-profiles/pi-agent/files/guides/pi/validation.md",
+            "when": "完成交付前核对最小验证命令与门禁"
+          },
+          {
+            "path": "source:templates/project-profiles/pi-agent/files/guides/pi/quality.md",
+            "when": "只读验收或检查截断/并发/生命周期/模式守卫前"
+          }
+        ]
+      }
     },
     "protocols": {
-      "append": {}
+      "append": {
+        "pi": [
+          {
+            "path": "source:templates/project-profiles/pi-agent/files/protocols/pi-project-contract.md",
+            "when": "设计判定 pi 交付范围、规划或恢复 pi phase、选择提交检查（t-push）和发布版本文件前"
+          }
+        ]
+      }
     }
   }
 }

@@ -5,7 +5,7 @@ import { Type } from "typebox";
 import { loadProjectConfig, type ProjectConfig, type ProjectConfigFilter } from "./project-config.ts";
 import { hasSkill, isFile, message, resolveSource, skillPrompt, toPosix } from "./t-tools-source.ts";
 import { draftModule, qualityRole, qualityRoles, reviewChanges, reviewPhase, type PendingVerification, type ReviewReceipt } from "./workflow-agent.ts";
-import { formatSelection, readModelConfig, selectModel, validateModelConfig, type ModelConfig } from "./workflow-models.ts";
+import { formatSelection, readModelConfig, selectModel, validateModelConfig, type ModelConfig, type Selection } from "./workflow-models.ts";
 import { checkNoQualityChanges, checkQualityReport, pushVerifiedChanges, worktreeFingerprint } from "./workflow-delivery.ts";
 import {
   checkDeliveryPhase, designDocuments, inferAdoption, isDemoPhase, loadPhaseCatalog, nextStage, validateActivePhases,
@@ -13,6 +13,7 @@ import {
 } from "./workflow-gates.ts";
 import { capText, formatWorkflowHeader, WorkflowProgress, workflowStatusKey } from "./workflow-progress.ts";
 import { runStageSession, type StageSession } from "./workflow-session.ts";
+import { addStageUsage, formatUsageSummary, toStageUsage, type ChildSessionStats, type StageUsage } from "./workflow-usage.ts";
 
 type BuiltinStage = "decision" | "research" | "prd" | "design" | "simplify" | "review" | "push";
 type Stage = BuiltinStage | Phase;
@@ -42,6 +43,7 @@ type Run = {
   pushSession?: string;
   pushedCommit?: string;
   stageModel?: string;
+  usage?: Partial<Record<string, StageUsage>>;
 };
 
 const entryType = "t-tools-workflow-v1";
@@ -312,6 +314,24 @@ export function registerWorkflow(pi: ExtensionAPI) {
       answered(run, pending, answer);
       progress.setResumed();
     }
+    const recordUsage = (stage: string, selection: Selection, note: string, stats: ChildSessionStats) => {
+      run.usage = { ...run.usage, [stage]: addStageUsage(run.usage?.[stage], toStageUsage(stats, formatSelection(selection) || undefined)) };
+      // Saved immediately: a pause after "waiting" writes no further snapshot, so the stage's cost must not ride it.
+      save(run, {});
+      // The documented subagent channel: the parent session's footer and /session totals count workflow child sessions.
+      pi.appendUsage({
+        kind: "workflow",
+        provider: selection.model?.provider ?? "workflow",
+        model: selection.model?.id ?? "unknown",
+        usage: {
+          input: stats.tokens.input, output: stats.tokens.output,
+          cacheRead: stats.tokens.cacheRead, cacheWrite: stats.tokens.cacheWrite,
+          totalTokens: stats.tokens.total,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: stats.cost },
+        },
+        note,
+      });
+    };
     while (true) {
       signal.throwIfAborted();
       const stage = run.stage;
@@ -415,9 +435,14 @@ export function registerWorkflow(pi: ExtensionAPI) {
           async execute(_id, { kind, handoff, module }, toolSignal) {
             if (kind === "design") {
               if (stage !== "design" || !module) throw new Error("Provide a module ID during design.");
+              const designSelection = selectModel(ctx, config, stage, "design") ?? selection;
               const result = await draftModule(
-                ctx, selectModel(ctx, config, stage, "design") ?? selection, run.source, run.id, module, handoff,
+                ctx, designSelection, run.source, run.id, module, handoff,
                 projectConfig, toolSignal ?? signal, progress,
+                (stats) => {
+                  recordUsage(stage, designSelection, `design:${module}`, stats);
+                  progress.addStageUsage(toStageUsage(stats));
+                },
               );
               return { content: [{ type: "text", text: JSON.stringify(result) }], details: null };
             }
@@ -430,9 +455,14 @@ export function registerWorkflow(pi: ExtensionAPI) {
               : index === -1 ? activePhases : [])
               .flatMap((phase) => run.reviews[phase]?.pending ?? []);
             const before = await worktreeFingerprint(pi, run, toolSignal ?? signal);
+            const acceptSelection = selectModel(ctx, config, stage, "accept") ?? selection;
             const { receipt, output } = await reviewPhase(
-              ctx, selectModel(ctx, config, stage, "accept") ?? selection, run.source, run.id, targetPhase, role, handoff,
+              ctx, acceptSelection, run.source, run.id, targetPhase, role, handoff,
               upstreamPending, catalog.changeScope, projectConfig, toolSignal ?? signal, progress,
+              (stats) => {
+                recordUsage(stage, acceptSelection, `accept:${targetPhase}`, stats);
+                progress.addStageUsage(toStageUsage(stats));
+              },
             );
             if (await worktreeFingerprint(pi, run, toolSignal ?? signal) !== before) {
               throw new Error("The worktree changed during independent acceptance. Review the current evidence again.");
@@ -454,11 +484,17 @@ export function registerWorkflow(pi: ExtensionAPI) {
           async execute(_id, { tasks }, toolSignal) {
             const allowed = stage === "simplify" ? ["simplify-reviewer"] : ["review-finder", "review-verifier"];
             if (tasks.some((task) => !allowed.includes(task.role))) throw new Error("Use the review roles for the active skill.");
-            const results = await Promise.allSettled(tasks.map(({ role, handoff }, index) =>
-              reviewChanges(
-                ctx, selectModel(ctx, config, stage, role) ?? selection, run.source, role, handoff,
+            const results = await Promise.allSettled(tasks.map(({ role, handoff }, index) => {
+              const roleSelection = selectModel(ctx, config, stage, role) ?? selection;
+              return reviewChanges(
+                ctx, roleSelection, run.source, role, handoff,
                 projectConfig, toolSignal ?? signal, progress, `[${index + 1}/${tasks.length}] ${role}`,
-              )));
+                (stats) => {
+                  recordUsage(stage, roleSelection, role, stats);
+                  progress.addStageUsage(toStageUsage(stats));
+                },
+              );
+            }));
             const output = results.map((result) => result.status === "fulfilled"
               ? { result: result.value } : { error: message(result.reason) });
             return { content: [{ type: "text", text: JSON.stringify(output) }], details: output };
@@ -531,7 +567,8 @@ export function registerWorkflow(pi: ExtensionAPI) {
             };
           },
         });
-      }, stagePrompt(run, catalog, projectConfig), selection, signal, progress.onStageEvent, trackStageSession);
+      }, stagePrompt(run, catalog, projectConfig), selection, signal, progress.onStageEvent, trackStageSession,
+        (stats) => recordUsage(stage, selection, stage, stats));
 
       if (run.status !== "running") return;
       let next: Stage | undefined;
@@ -685,7 +722,8 @@ export function registerWorkflow(pi: ExtensionAPI) {
           if (run.status === "finished") {
             const reports = Object.values(run.reviews).flatMap((receipt) => receipt ? [receipt.path] : []);
             const push = run.pushedCommit ? ` and pushed ${run.pushedCommit}` : "";
-            ctx.ui.notify(`Workflow ${run.id} passed local acceptance${push}. ${reports.join(", ")}`, "info");
+            const usage = formatUsageSummary(run.usage);
+            ctx.ui.notify(`Workflow ${run.id} passed local acceptance${push}. ${reports.join(", ")}${usage}`, "info");
           } else if (run.pending) {
             ctx.ui.notify(`Unanswered: ${run.pending.question} Resume with /workflow ${run.id}.`, "warning");
           } else if (run.status === "paused") {

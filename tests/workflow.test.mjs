@@ -11,6 +11,7 @@ import { checkQualityReport } from "../extensions/workflow-delivery.ts";
 import { checkDeliveryPhase, inferAdoption, loadPhaseCatalog, validateActivePhases } from "../extensions/workflow-gates.ts";
 import { readModelConfig, resolveReference, selectModel, validateModelConfig } from "../extensions/workflow-models.ts";
 import { summarizeToolCall } from "../extensions/workflow-progress.ts";
+import { addStageUsage, formatTokens, formatUsageSummary, messageUsage, toStageUsage } from "../extensions/workflow-usage.ts";
 import { openPiClient, packageRoot } from "./pi-rpc.mjs";
 
 const checkpoint = 'return await tools.workflow_checkpoint({outcome:"completed"});';
@@ -62,8 +63,13 @@ function toolCall(request, name, input) {
 function sendModelResponse(res, delta, model = "workflow-test") {
   const metadata = { id: "fixture", object: "chat.completion.chunk", model };
   res.writeHead(200, { "Content-Type": "text/event-stream" });
-  for (const [change, finish] of [[{ role: "assistant", ...delta }, null], [{}, delta.tool_calls ? "tool_calls" : "stop"]]) {
-    res.write(`data: ${JSON.stringify({ ...metadata, choices: [{ index: 0, delta: change, finish_reason: finish }] })}\n\n`);
+  const chunks = [[{ role: "assistant", ...delta }, null], [{}, delta.tool_calls ? "tool_calls" : "stop"]];
+  for (const [change, finish] of chunks) {
+    // The closing chunk carries usage so per-stage token accounting has deterministic data to sum.
+    const usage = finish ? { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 } : undefined;
+    res.write(`data: ${JSON.stringify({
+      ...metadata, choices: [{ index: 0, delta: change, finish_reason: finish }], ...(usage ? { usage } : {}),
+    })}\n\n`);
   }
   res.end("data: [DONE]\n\n");
 }
@@ -273,7 +279,9 @@ test("real Pi isolates stages, resumes questions and interrupted push, and runs 
   const roleModels = {};
   let implementationReport;
   const id = "smoke";
+  let modelRequests = 0;
   const project = await fixture(t, (request) => {
+    modelRequests += 1;
     const { prompt, results } = stageTurn(request, id);
     const messages = request.messages;
     assert.equal(messages.filter((item) => item.role === "user").length, 1, "only the active session's prompt reaches the model");
@@ -478,6 +486,9 @@ test("real Pi isolates stages, resumes questions and interrupted push, and runs 
   client.send({ type: "prompt", message: "/workflow smoke" });
   const finished = await client.next(notice("passed local acceptance"));
   assert.ok(finished.message.includes(` and pushed ${git(project.project, "rev-parse", "HEAD")}.`), finished.message);
+  // Every fixture response reports 150 tokens, so the completion notice totals every child-session request.
+  assert.ok(finished.message.includes(`total ${formatTokens(modelRequests * 150)}/$0.00.`), finished.message);
+  assert.match(finished.message, /Usage: decision \d+(\.\d+)?[kM]?\/\$0\.00/);
 
   assert.deepEqual(answers, ["custom scope", "Internal"]);
   assert.deepEqual(stageModels, {
@@ -1302,6 +1313,7 @@ test("real Pi lists pre-run execution plan without Operation aborted and streams
   const joined = widgets.filter(Array.isArray).map((lines) => lines.join("\n"));
   assert.ok(joined.some((text) => text.includes(`Workflow ${id} · design · running`)), `missing stage widget: ${joined.join("\n---\n")}`);
   assert.ok(joined.some((text) => text.includes("Subagents (") && text.includes("project-design (api)")), `missing subagent widget: ${joined.join("\n---\n")}`);
+  assert.ok(joined.some((text) => / · \d+(?:\.\d+)?[kM]? · \$\d+\.\d{2}\)/.test(text)), `missing stage usage in widget: ${joined.join("\n---\n")}`);
   assert.equal(widgets.at(-1), undefined, "expected widget to be cleared when workflow pauses");
 });
 
@@ -1420,4 +1432,29 @@ test("real Pi passes simplify report to review and pushes directly after quality
   assert.deepEqual(stages, ["design", "implementation", "simplify", "review", "push"]);
   assert.equal(await readFile(join(project.project, "app.txt"), "utf8"), "simplified v2 (comment cleaned)");
   assert.equal(git(project.project, "rev-parse", "HEAD"), git(project.project, "ls-remote", "origin", "refs/heads/main").split(/\s+/)[0]);
+});
+
+test("stage usage merges per stage id and formats the completion summary", () => {
+  assert.deepEqual(
+    messageUsage({ input: 7, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 10, cost: { total: 0.5 } }),
+    { input: 7, output: 3, cacheRead: 0, cacheWrite: 0, total: 10, cost: 0.5 },
+  );
+  const first = toStageUsage({ tokens: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0, total: 150 }, cost: 0 }, "fixture/workflow-test");
+  const merged = addStageUsage(
+    first,
+    toStageUsage({ tokens: { input: 900, output: 450, cacheRead: 10, cacheWrite: 0, total: 1360 }, cost: 0.25 }, "fixture/other"),
+  );
+  assert.equal(merged.model, "fixture/workflow-test", "the first writer keeps the model label");
+  assert.equal(merged.total, 1510);
+  assert.equal(addStageUsage(undefined, merged), merged);
+  const summary = formatUsageSummary({
+    decision: merged,
+    push: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, total: 3, cost: 0.004 },
+  });
+  assert.equal(summary, " Usage: decision 1.5k/$0.25 · push 3/$0.00 · total 1.5k/$0.25.");
+  assert.equal(formatUsageSummary(undefined), "");
+  assert.equal(formatTokens(999), "999");
+  assert.equal(formatTokens(1500), "1.5k");
+  assert.equal(formatTokens(15_000), "15k");
+  assert.equal(formatTokens(1_500_000), "1.5M");
 });

@@ -11,6 +11,7 @@ import { isFile, message, slugPattern, toPosix } from "./t-tools-source.ts";
 import { formatSelection, type Selection } from "./workflow-models.ts";
 import type { WorkflowProgress } from "./workflow-progress.ts";
 import type { StageSession } from "./workflow-session.ts";
+import type { ChildSessionStats } from "./workflow-usage.ts";
 import { Value } from "typebox/value";
 
 const string = Type.String({ minLength: 1 });
@@ -82,6 +83,7 @@ async function runWorker<S extends TSchema>(
   ctx: ExtensionContext, selection: Selection, source: string, role: string, instructions: string, schema: S,
   projectConfig?: ProjectConfig, filter?: ProjectConfigFilter, signal?: AbortSignal,
   progress?: WorkflowProgress, label?: string, validate?: (result: Static<S>) => void,
+  onUsage?: (stats: ChildSessionStats) => void,
 ): Promise<Static<S>> {
   if (!selection.model) throw new Error("Select a configured Pi model before delegating a workflow role.");
   if (!slugPattern.test(role)) throw new Error(`Invalid workflow role name: ${role}.`);
@@ -155,6 +157,11 @@ async function runWorker<S extends TSchema>(
     handle?.fail(message(error));
     throw error;
   } finally {
+    try {
+      if (session) onUsage?.(session.getSessionStats());
+    } catch {
+      // Usage capture must not block worker cleanup.
+    }
     unsubscribe?.();
     signal?.removeEventListener("abort", abort);
     session?.dispose();
@@ -164,6 +171,7 @@ async function runWorker<S extends TSchema>(
 export async function draftModule(
   ctx: ExtensionContext, selection: Selection, source: string, feature: string, module: string, handoff: string,
   projectConfig?: ProjectConfig, signal?: AbortSignal, progress?: WorkflowProgress,
+  onUsage?: (stats: ChildSessionStats) => void,
 ) {
   const output = `.ai/design/${feature}/${module}.md`;
   const moduleRole = `${module}-design`;
@@ -183,7 +191,7 @@ export async function draftModule(
         throw new Error("The successful module draft has unresolved design checks.");
       }
     }
-  });
+  }, onUsage);
   return result;
 }
 
@@ -191,6 +199,7 @@ export async function reviewPhase(
   ctx: ExtensionContext, selection: Selection, source: string, feature: string, phase: string, role: string,
   handoff: string, upstreamPending: PendingVerification, changeScope: Record<string, false>,
   projectConfig?: ProjectConfig, signal?: AbortSignal, progress?: WorkflowProgress,
+  onUsage?: (stats: ChildSessionStats) => void,
 ) {
   const result = await runWorker(ctx, selection, source, role, [
     `Review ${JSON.stringify(feature)} phase ${phase} under the acceptance and verification-evidence contracts. Independently check the raw logs, coverage, and applicability. Reuse valid dev/test run evidence when the contract permits. Require a new execution only for missing or invalid evidence, or a requirement for an independent rerun. Mark a missing required check unverified and explain what the caller needs to run.`,
@@ -209,7 +218,7 @@ export async function reviewPhase(
         gates.some((gate) => gate.result === "passed" ? !gate.evidence.length : !gate.reason?.trim())) {
       throw new Error("The verifier's conclusion disagrees with its gates or findings.");
     }
-  });
+  }, onUsage);
   const completion = result.task_completion;
   const rejected = rejectionOf(result);
 
@@ -266,8 +275,9 @@ export const qualityRoles = Object.keys(qualityOutput);
 export function reviewChanges(
   ctx: ExtensionContext, selection: Selection, source: string, role: Static<typeof qualityRole>, handoff: string,
   projectConfig?: ProjectConfig, signal?: AbortSignal, progress?: WorkflowProgress, label?: string,
+  onUsage?: (stats: ChildSessionStats) => void,
 ) {
   return runWorker(ctx, selection, source, role,
     `Use the supplied diff, source paths and instructions to complete only the assigned review. Return your result through workflow_submit.\n\nHandoff:\n${handoff}`,
-    qualityOutput[role], projectConfig, { guideTopics: ["core"], protocolStages: ["core", "quality"] }, signal, progress, label);
+    qualityOutput[role], projectConfig, { guideTopics: ["core"], protocolStages: ["core", "quality"] }, signal, progress, label, undefined, onUsage);
 }

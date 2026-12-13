@@ -4,6 +4,7 @@ import {
   type AgentSessionEvent, type ExtensionAPI, type ExtensionContext, type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
 import type { Selection } from "./workflow-models.ts";
+import type { ChildSessionStats } from "./workflow-usage.ts";
 
 export type StageSession = Awaited<ReturnType<typeof createAgentSession>>["session"];
 
@@ -11,6 +12,7 @@ export async function runStageSession(
   pi: ExtensionAPI, ctx: ExtensionContext, extension: ExtensionFactory, prompt: string, selection: Selection, signal: AbortSignal,
   onEvent?: (event: AgentSessionEvent) => void,
   onSession?: (session: StageSession | undefined) => void,
+  onStats?: (stats: ChildSessionStats) => void,
 ) {
   const agentDir = getAgentDir();
   const settingsManager = SettingsManager.inMemory(pi.getSettings(), { projectTrusted: ctx.isProjectTrusted() });
@@ -46,6 +48,12 @@ export async function runStageSession(
     const last = session.messages.at(-1);
     if (last?.role === "assistant" && last.stopReason === "error") throw new Error(last.errorMessage || "The stage model request failed.");
   } finally {
+    try {
+      // Captured before dispose so an aborted stage still reports its partial usage.
+      onStats?.(session.getSessionStats());
+    } catch {
+      // Usage capture must not block stage cleanup.
+    }
     onSession?.(undefined);
     unsubscribe?.();
     signal.removeEventListener("abort", abort);

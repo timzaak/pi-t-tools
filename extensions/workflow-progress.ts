@@ -1,4 +1,5 @@
 import type { AgentSessionEvent, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { addStageUsage as mergeStageUsage, formatTokens, messageUsage, type StageUsage } from "./workflow-usage.ts";
 
 /** Shared by the status line (setStatus) and this widget (setWidget) so both slots name the same workflow. */
 export const workflowStatusKey = "t-tools-workflow";
@@ -127,6 +128,7 @@ export class WorkflowProgress {
   private status: "starting" | "running" | "waiting" = "starting";
   private stageStartedAt = Date.now();
   private turn = 0;
+  private stageUsage?: StageUsage;
   private activity = "Starting...";
   private streamBuffer = "";
   private activeTools = new Map<string, string>();
@@ -146,6 +148,7 @@ export class WorkflowProgress {
     this.stage = stage;
     this.status = "starting";
     this.stageStartedAt = Date.now();
+    this.stageUsage = undefined;
     this.activity = "Initializing Pi session...";
     this.ensureTimer();
     this.renderNow();
@@ -157,6 +160,7 @@ export class WorkflowProgress {
     this.status = "running";
     this.stageStartedAt = Date.now();
     this.turn = 0;
+    this.stageUsage = undefined;
     this.activity = "Starting isolated stage session...";
     this.streamBuffer = "";
     this.activeTools.clear();
@@ -190,6 +194,12 @@ export class WorkflowProgress {
     this.renderNow();
   }
 
+  /** Fold a finished worker session's usage into the stage display; the stage session itself reports live through onStageEvent. */
+  addStageUsage(usage: StageUsage) {
+    this.stageUsage = mergeStageUsage(this.stageUsage, usage);
+    this.renderNow();
+  }
+
   onStageEvent = (event: AgentSessionEvent) => {
     if (this.disposed) return;
     switch (event.type) {
@@ -199,6 +209,14 @@ export class WorkflowProgress {
         if (!this.activeTools.size) this.activity = "Thinking...";
         this.renderNow();
         break;
+      case "message_end": {
+        const { message } = event;
+        if (message.role === "assistant") {
+          this.stageUsage = mergeStageUsage(this.stageUsage, messageUsage(message.usage));
+          this.scheduleRender();
+        }
+        break;
+      }
       case "message_update": {
         const sub = event.assistantMessageEvent;
         if (sub.type === "thinking_delta" && !this.activeTools.size) {
@@ -356,7 +374,8 @@ export class WorkflowProgress {
     const now = Date.now();
     const elapsed = formatDuration(now - this.stageStartedAt);
     const turnPart = this.turn > 0 ? ` · turn ${this.turn}` : "";
-    const header = `${formatWorkflowHeader(this.workflowId, this.stage, this.status, this.model)} (${elapsed}${turnPart})`;
+    const usagePart = this.stageUsage ? ` · ${formatTokens(this.stageUsage.total)} · $${this.stageUsage.cost.toFixed(2)}` : "";
+    const header = `${formatWorkflowHeader(this.workflowId, this.stage, this.status, this.model)} (${elapsed}${turnPart}${usagePart})`;
     const lines: string[] = [header, `  Stage: ${this.activity}`];
 
     if (this.recent.length) {

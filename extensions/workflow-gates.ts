@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import type { Dirent } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { isFile, parseJson, section, slugPattern } from "./t-tools-source.ts";
+import type { ProjectConfig } from "./project-config.ts";
+import { isFile, parseJson } from "./t-tools-source.ts";
 import type { ReviewReceipt } from "./workflow-agent.ts";
 
 export type Phase = string;
@@ -18,7 +19,6 @@ export type PhaseCatalog = {
 };
 
 const terminal = ["completed", "skipped"];
-const notApplicable = /^(?:不适用|n\/a|none|-|–|—)$/i;
 
 type GateInput = {
   id: string;
@@ -34,83 +34,46 @@ function isStringList(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string" && item.trim());
 }
 
-function backtickSlugs(text: string, exclude: Set<string> = new Set()): string[] {
-  const items: string[] = [];
-  for (const match of text.matchAll(/`([^`\r\n]+)`/g)) {
-    const value = match[1].trim();
-    if (slugPattern.test(value) && !exclude.has(value) && !items.includes(value)) items.push(value);
-  }
-  return items;
-}
-
-export async function loadPhaseCatalog(source: string, signal?: AbortSignal): Promise<PhaseCatalog> {
-  const path = join(source, "protocols", "task-phase-execution.md");
-  const text = await readFile(path, { encoding: "utf8", signal });
-  const phasesSection = section(text, "Phases");
-  // Sentence-bounded captures: stop at either full stop, and never start mid-word ("非Demo阶段为" must not match).
-  const supportedLine = /`supported_phases`[^。.\r\n]*/i.exec(phasesSection)?.[0] ?? "";
-  const supported = backtickSlugs(supportedLine, new Set(["supported_phases", "active_phases"]));
-  if (!supported.length) {
-    throw new Error(`Could not parse supported_phases from ${path}.`);
+/**
+ * Build the workflow phase catalog from `.agents/t-tools.json` supported_phases and the shared
+ * category role mapping in protocols/task-phase-execution.md.
+ */
+export async function loadPhaseCatalog(
+  source: string,
+  projectConfig?: Pick<ProjectConfig, "supportedPhases">,
+  signal?: AbortSignal,
+): Promise<PhaseCatalog> {
+  signal?.throwIfAborted();
+  const supported = projectConfig?.supportedPhases;
+  if (!supported?.length) {
+    throw new Error(
+      "Missing supported_phases in .agents/t-tools.json. Run /t-tool t-init or declare supported_phases before starting a workflow.",
+    );
   }
 
-  const demoLine = /(?<![\p{L}\p{N}\-])(?:Demo\s*阶段(?:为|是|包括|[:：])|demo\s+phases?\s*(?:are|include|[:：]))[^。.\r\n]*/iu.exec(phasesSection)?.[0] ?? "";
-  const declaredDemo = new Set(backtickSlugs(demoLine));
-
-  const acceptRoles: Record<Phase, string> = {};
-  const noTest = new Set<Phase>();
-  const rows = section(text, "Role Mapping").split(/\r?\n/).map((line) => line.trim())
-    .filter((line) => line.startsWith("|") && line.endsWith("|"))
-    .map((line) => line.slice(1, -1).split("|").map((cell) => cell.trim()))
-    .filter((cells) => !cells.every((cell) => /^:?-{3,}:?$/.test(cell)));
-
-  for (const cells of rows.slice(1)) {
-    if (cells.length < 4) continue;
-    const phases = cells[0].split(/[\/,]/).map((item) => item.replace(/`/g, "").trim()).filter((item) => slugPattern.test(item));
-    const testRole = cells[2].replace(/`/g, "").trim();
-    const acceptRole = cells[3].replace(/`/g, "").trim();
-    if (!slugPattern.test(acceptRole)) continue;
-    for (const phase of phases) {
-      acceptRoles[phase] = acceptRole;
-      if (notApplicable.test(testRole)) noTest.add(phase);
-    }
-  }
-
-  for (const phase of supported) {
-    const acceptRole = acceptRoles[phase];
-    if (!acceptRole) {
-      throw new Error(`Missing accept role mapping for phase ${phase} in ${path}.`);
-    }
-    if (!await isFile(join(source, "agents", `${acceptRole}.md`))) {
-      throw new Error(`Missing accept role file for phase ${phase}: agents/${acceptRole}.md under ${source}.`);
-    }
-  }
-
-  // Parsed once per run so each acceptance reports the same change_scope keys.
-  const contractPath = join(source, "protocols", "agent-task-output-contract.md");
-  const contract = await readFile(contractPath, { encoding: "utf8", signal }).catch((error: NodeJS.ErrnoException) => {
-    if (error.code !== "ENOENT") throw error;
-    return "";
-  });
-  const block = /"change_scope"\s*:\s*\{([^}]+)\}/.exec(contract)?.[1];
-  const changeScope: Record<string, false> = {};
-  if (block) {
-    for (const match of block.matchAll(/"([a-z][a-z0-9_]*)"\s*:/g)) changeScope[match[1]] = false;
-    const missing = supported.filter((phase) => !Object.hasOwn(changeScope, phase.replace(/-/g, "_")));
-    if (missing.length) {
-      throw new Error(`The change_scope keys in ${contractPath} do not cover ${missing.join(", ")}.`);
-    }
-  }
-  if (!Object.keys(changeScope).length) {
-    for (const phase of supported) changeScope[phase.replace(/-/g, "_")] = false;
-  }
-
-  const demo = declaredDemo.size
-    ? supported.filter((phase) => declaredDemo.has(phase))
-    : supported.filter((phase) => noTest.has(phase) || phase.endsWith("-demo"));
+  const demo = supported.filter((phase) => phase === "web-demo" || phase.endsWith("-demo"));
   const demoSet = new Set(demo);
   const implementation = supported.filter((phase) => !demoSet.has(phase));
-  return { supported, implementation, demo, acceptRoles, changeScope };
+
+  // Category role mapping per protocols/task-phase-execution.md: web-demo uses web-demo-accept;
+  // implementation phases and other custom *-demo phases default to project-accept.
+  const acceptRoles: Record<Phase, string> = {};
+  const checkedRoles = new Set<string>();
+  for (const phase of supported) {
+    const acceptRole = phase === "web-demo" ? "web-demo-accept" : "project-accept";
+    acceptRoles[phase] = acceptRole;
+    if (!checkedRoles.has(acceptRole)) {
+      if (!await isFile(join(source, "agents", `${acceptRole}.md`))) {
+        throw new Error(`Missing accept role file for phase ${phase}: agents/${acceptRole}.md under ${source}.`);
+      }
+      checkedRoles.add(acceptRole);
+    }
+  }
+
+  const changeScope: Record<string, false> = {};
+  for (const phase of supported) changeScope[phase.replace(/-/g, "_")] = false;
+
+  return { supported: [...supported], implementation, demo, acceptRoles, changeScope };
 }
 
 export function isDemoPhase(catalog: PhaseCatalog, phase: Phase): boolean {
@@ -235,8 +198,10 @@ export async function nextStage(
     }
     case "design": {
       await designDocuments(pi, run, signal);
-      const resolved = catalog ?? await loadPhaseCatalog(run.source, signal);
-      return validateActivePhases(run.phases, resolved)[0];
+      if (!catalog) {
+        throw new Error("Design gate requires a loaded phase catalog from .agents/t-tools.json supported_phases.");
+      }
+      return validateActivePhases(run.phases, catalog)[0];
     }
     default:
       throw new Error(`nextStage handles only the builtin stages; use checkDeliveryPhase for ${run.stage}.`);

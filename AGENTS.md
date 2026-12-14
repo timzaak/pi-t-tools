@@ -6,7 +6,7 @@
 
 - 启动、命令用法和 MCP 配置见 [README.md](README.md)。
 - 执行检查前读 [scripts/index.md](scripts/index.md)。测试命令、加载诊断及运行条件统一在该索引维护。
-- 项目适用的 t-tools 工程指南与协议映射见 [.agents/t-tools.json](.agents/t-tools.json)（不复制插件正文；本机源路径与 `models` 配置在 gitignored 的 `.agents/t-tools-source.json` 或环境变量中解析）。
+- 项目适用的交付阶段（`supported_phases`）、t-tools 工程指南与协议映射见 [.agents/t-tools.json](.agents/t-tools.json)（不复制插件正文；本机源路径与 `models` 配置在 gitignored 的 `.agents/t-tools-source.json` 或环境变量中解析）。
 
 ## 开发准则
 
@@ -23,4 +23,4 @@
 - 用项目已有配置和 Codemode 发现 MCP 工具。所需能力不可用时，保留阶段状态并指出缺少的能力。
 - 推进阶段以 t-tools 的实际产物和证据为准。各阶段使用独立 Pi 上下文，通过磁盘产物交接。需要人工裁决时保留待答状态；运行期间输入的文本作为追加指引注入当前阶段会话（下一回合边界生效，无活跃会话时排队给下一阶段），阶段消化后重新过门禁。推进位置和问题随原 Pi 会话恢复，项目阶段状态仍由 t-tools 管理。会话内无运行记录时，`/workflow <task-id>` 依据 `.ai/` 已有产物推断阶段并接管（最深到设计，文件存在性判定，权威校验留给阶段门禁），goal 缺省从产物标题推导。
 - 阶段会话与只读子会话的模型从目标项目 `.agents/t-tools-source.json` 的 `models` 段解析，引用格式为 `provider/id[:thinking]`，顺序为角色、所在阶段、`default`，均未配置时继承当前 Pi 会话的模型。`/workflow` 启动时校验键名与模型可用性，不合法则不启动。
-- 实现和测试由对应阶段的会话执行，独立验收会话只读核查原始证据。交付阶段与角色映射从选定 t-tools 源的 `protocols/task-phase-execution.md` 动态解析，并由设计阶段门禁确认本次适用阶段。`/workflow` 在每个实现阶段验收后各自依次运行 `t-simplify`、`t-review --fix`（读取前序 `t-simplify` 报告）和 `t-push`，远端确认推送后再进入下一个适用阶段；Demo 阶段验收后跳过 `t-review`，仅运行 `t-simplify` 和 `t-push`。正式文档发布仍由用户单独触发。
+- 实现和测试由对应阶段的会话执行，独立验收会话只读核查原始证据。项目的 `supported_phases` 必须由目标项目 `.agents/t-tools.json` 声明（无插件默认阶段集，缺失时阻断 `/workflow`），角色映射按 `protocols/task-phase-execution.md` 的阶段类别规则解析（`web-demo` 用 `web-demo-accept`，实现阶段与其他自定义 `*-demo` 用 `project-accept`），并由设计阶段门禁确认本次适用阶段。`/workflow` 在每个实现阶段验收后各自依次运行 `t-simplify`、`t-review --fix`（读取前序 `t-simplify` 报告）和 `t-push`，远端确认推送后再进入下一个适用阶段；Demo 阶段验收后跳过 `t-review`，仅运行 `t-simplify` 和 `t-push`。正式文档发布仍由用户单独触发。

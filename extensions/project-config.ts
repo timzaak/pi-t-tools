@@ -12,8 +12,8 @@ export type ResolvedEntry = {
 
 export type ProjectConfig = {
   configPath: string;
-  sourceRevision?: string;
   domains: string[];
+  supportedPhases: string[];
   guides: Record<string, ResolvedEntry[]>;
   protocols: Record<string, ResolvedEntry[]>;
   guideOverrides: Record<string, string>;
@@ -25,7 +25,8 @@ export type ProjectConfigFilter = {
   protocolStages?: readonly string[];
 };
 
-const TOP_LEVEL_KEYS = new Set(["$schema_version", "source_revision", "domains", "guides", "protocols", "custom"]);
+const TOP_LEVEL_KEYS = new Set(["$schema_version", "domains", "supported_phases", "guides", "protocols", "custom"]);
+const PHASE_NAME_PATTERN = /^[a-z][a-z0-9-]*$/;
 const WINDOWS_DRIVE = /^[A-Za-z]:/;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -161,14 +162,6 @@ export async function loadProjectConfig(cwd: string, sourceRoot: string): Promis
     throw new Error(`${label}: "$schema_version" must be integer 1.`);
   }
 
-  let sourceRevision: string | undefined;
-  if (data.source_revision !== undefined) {
-    if (typeof data.source_revision !== "string" || !data.source_revision.trim()) {
-      throw new Error(`${label}: "source_revision" must be a non-empty string.`);
-    }
-    sourceRevision = data.source_revision.trim();
-  }
-
   if (!Array.isArray(data.domains) || !data.domains.length ||
       data.domains.some((item) => typeof item !== "string" || !item.trim())) {
     throw new Error(`${label}: "domains" must be a non-empty array of non-empty strings.`);
@@ -176,6 +169,22 @@ export async function loadProjectConfig(cwd: string, sourceRoot: string): Promis
   const domains = data.domains.map((item: string) => item.trim());
   if (new Set(domains).size !== domains.length) {
     throw new Error(`${label}: "domains" must not contain duplicates.`);
+  }
+
+  if (!Array.isArray(data.supported_phases) || !data.supported_phases.length) {
+    throw new Error(`${label}: "supported_phases" must be a non-empty array of kebab-case strings.`);
+  }
+  const supportedPhases: string[] = [];
+  const seenPhases = new Set<string>();
+  for (const [index, item] of data.supported_phases.entries()) {
+    if (typeof item !== "string" || !PHASE_NAME_PATTERN.test(item)) {
+      throw new Error(`${label}.supported_phases[${index}]: phase name must match ^[a-z][a-z0-9-]*$.`);
+    }
+    if (seenPhases.has(item)) {
+      throw new Error(`${label}.supported_phases[${index}]: duplicate phase name "${item}".`);
+    }
+    seenPhases.add(item);
+    supportedPhases.push(item);
   }
 
   const rawGuides = readSectionMap(data.guides, ["source"], `${label}.guides`);
@@ -290,8 +299,8 @@ export async function loadProjectConfig(cwd: string, sourceRoot: string): Promis
 
   return {
     configPath: toPosix(configPath),
-    sourceRevision,
     domains,
+    supportedPhases,
     guides,
     protocols,
     guideOverrides,
@@ -304,7 +313,7 @@ export async function loadProjectConfig(cwd: string, sourceRoot: string): Promis
  */
 export function formatProjectConfigPrompt(config: ProjectConfig, filter?: ProjectConfigFilter): string {
   const lines = [
-    `Project routing config is active at ".agents/t-tools.json" (domains: ${config.domains.join(", ")}). Follow its guide/protocol mapping instead of assuming unrelated stacks; resolve source: under \${CLAUDE_PLUGIN_ROOT} and local: under the project root.`,
+    `Project routing config is active at ".agents/t-tools.json" (domains: ${config.domains.join(", ")}; supported_phases: ${config.supportedPhases.join(", ")}). Follow its guide/protocol mapping instead of assuming unrelated stacks; resolve source: under \${CLAUDE_PLUGIN_ROOT} and local: under the project root.`,
   ];
 
   const overrideEntries = Object.entries(config.guideOverrides);

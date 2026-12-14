@@ -16,35 +16,13 @@ import { openPiClient, packageRoot } from "./pi-rpc.mjs";
 
 const checkpoint = 'return await tools.workflow_checkpoint({outcome:"completed"});';
 
-const generalProtocol = [
-  "# Task Phase Execution Contract",
-  "## Phases",
-  "`supported_phases` 为 `implementation`, `web-demo`, `pi`。默认顺序为 `implementation -> pi -> web-demo`，不适用项跳过。pi 没有 Demo 阶段，运行时冒烟证据由 pi 阶段的 dev/accept 记录。",
-  "## Role Mapping",
-  "| phase | dev | test（按需） | accept |",
-  "| --- | --- | --- | --- |",
-  "| implementation | project-dev | project-test | project-accept |",
-  "| pi | pi-dev | pi-test | pi-accept |",
-  "| web-demo | web-demo-dev | 不适用 | web-demo-accept |",
-].join("\n");
-
-const multiStackProtocol = [
-  "# Task Phase Execution Contract",
-  "## Phases",
-  "`supported_phases` 为 `backend`, `frontend`, `extension`, `miniapp`, `flutter`, `shopify-app`, `shopify-extension`, `web-demo`, `extension-demo`, `flutter-demo`。其中 Demo 阶段为 `web-demo`, `extension-demo`, `flutter-demo`，其余为实现阶段。",
-  "## Role Mapping",
-  "| phase | dev | test（按需） | accept |",
-  "| --- | --- | --- | --- |",
-  "| backend | backend-dev | backend-test | backend-accept |",
-  "| frontend | frontend-dev | frontend-test | frontend-accept |",
-  "| extension | extension-dev | extension-test | extension-accept |",
-  "| miniapp | miniapp-dev | miniapp-test | miniapp-accept |",
-  "| flutter | flutter-dev | flutter-test | flutter-accept |",
-  "| shopify-app / shopify-extension | shopify-dev | shopify-test | shopify-accept |",
-  "| web-demo | web-demo-dev | 不适用 | web-demo-accept |",
-  "| extension-demo | extension-demo-dev | 不适用 | extension-demo-accept |",
-  "| flutter-demo | flutter-demo-dev | 不适用 | flutter-demo-accept |",
-].join("\n");
+const defaultProjectConfig = JSON.stringify({
+  $schema_version: 1,
+  domains: ["core"],
+  supported_phases: ["implementation", "pi", "web-demo"],
+  guides: {},
+  protocols: {},
+});
 
 function codeWrite(path, content) {
   return `await tools.write(${JSON.stringify({ path, content })});`;
@@ -169,16 +147,12 @@ async function fixture(t, model, extraFiles = {}, options = {}) {
       '}',
     ].join("\n"),
     "project/.agents/t-tools-source.json": JSON.stringify({ root: source, ...options.source }),
+    "project/.agents/t-tools.json": defaultProjectConfig,
     "project/.gitignore": ".ai/\n.pi/\n.agents/\n",
     "project/app.txt": "initial\n",
     "t-tools source/.claude-plugin/plugin.json": '{"name":"t-tools"}',
     "t-tools source/README.md": "# t-tools smoke fixture",
-    "t-tools source/protocols/task-phase-execution.md": generalProtocol,
-    "t-tools source/protocols/agent-task-output-contract.md": JSON.stringify({
-      task_completion: { change_scope: { implementation: false, web_demo: false, pi: false } },
-    }),
     "t-tools source/agents/project-accept.md": "# Review implementation evidence",
-    "t-tools source/agents/pi-accept.md": "# Review pi evidence",
     "t-tools source/agents/web-demo-accept.md": "# Review demo evidence",
     "t-tools source/agents/project-design.md": "# Design only the selected module",
     "t-tools source/agents/pi-design.md": "# Design pi module",
@@ -696,11 +670,12 @@ test("real Pi supports dynamic multi-implementation phases and flutter-demo (sim
     const acceptRole = /^# Agent Role: ([a-z-]+-accept)/.exec(prompt)?.[1];
     if (acceptRole) {
       acceptRoles.push(acceptRole);
-      if (acceptRole === "flutter-demo-accept" && prompt.includes("Verify Patrol login flow")) {
+      const reviewedPhase = /phase ([a-z0-9-]+) under/.exec(prompt)?.[1];
+      if (reviewedPhase === "flutter-demo" && prompt.includes("Verify Patrol login flow")) {
         flutterDemoSawUpstream = true;
       }
-      const pending = acceptRole === "flutter-accept"
-        ? [{ scenario: "Verify Patrol login flow", owner: "flutter-demo-accept", location: "patrol_test/login_test.dart" }]
+      const pending = reviewedPhase === "flutter"
+        ? [{ scenario: "Verify Patrol login flow", owner: "project-accept", location: "patrol_test/login_test.dart" }]
         : [];
       return toolCall(request, "workflow_submit", {
         report: `# Accepted by ${acceptRole}`,
@@ -821,22 +796,14 @@ test("real Pi supports dynamic multi-implementation phases and flutter-demo (sim
     }
     return toolCall(request, "codemode", { code: script });
   }, {
-    "t-tools source/protocols/task-phase-execution.md": multiStackProtocol,
-    "t-tools source/protocols/agent-task-output-contract.md": JSON.stringify({
-      task_completion: { change_scope: {
-        backend: false, frontend: false, extension: false, miniapp: false, flutter: false,
-        shopify_app: false, shopify_extension: false, web_demo: false, extension_demo: false, flutter_demo: false,
-      } },
+    "project/.agents/t-tools.json": JSON.stringify({
+      $schema_version: 1,
+      domains: ["core"],
+      supported_phases: ["backend", "flutter", "flutter-demo"],
+      guides: {},
+      protocols: {},
     }),
     "t-tools source/agents/flutter-design.md": "# Design flutter module",
-    "t-tools source/agents/backend-accept.md": "# Accept backend",
-    "t-tools source/agents/flutter-accept.md": "# Accept flutter",
-    "t-tools source/agents/flutter-demo-accept.md": "# Accept flutter demo",
-    "t-tools source/agents/frontend-accept.md": "# Accept frontend",
-    "t-tools source/agents/extension-accept.md": "# Accept extension",
-    "t-tools source/agents/miniapp-accept.md": "# Accept miniapp",
-    "t-tools source/agents/shopify-accept.md": "# Accept shopify",
-    "t-tools source/agents/extension-demo-accept.md": "# Accept extension demo",
   });
 
   const client = project.open("flutter-workflow");
@@ -857,9 +824,9 @@ test("real Pi supports dynamic multi-implementation phases and flutter-demo (sim
     ".ai/quality/simplify-20261201-100002.md",
   ]);
   assert.deepEqual(acceptRoles, [
-    "backend-accept",
-    "flutter-accept",
-    "flutter-demo-accept",
+    "project-accept",
+    "project-accept",
+    "project-accept",
   ]);
   assert.equal(flutterDemoSawUpstream, true);
   assert.equal(git(project.project, "rev-list", "--count", "HEAD"), "4");
@@ -1018,6 +985,7 @@ test("real Pi runs a pi-only delivery with project config overrides and rejects 
     "project/.agents/t-tools.json": JSON.stringify({
       $schema_version: 1,
       domains: ["core", "pi"],
+      supported_phases: ["pi"],
       guides: { pi: [{ path: "source:guides/pi/index.md", when: "before pi work" }] },
       protocols: {},
       custom: { guides: { overrides: { "source:guides/pi/index.md": "local:docs/local-pi.md" } } },
@@ -1028,7 +996,7 @@ test("real Pi runs a pi-only delivery with project config overrides and rejects 
   client.send({ type: "prompt", message: `/workflow ${id} Deliver a pi extension` });
   await client.next(notice("passed local acceptance"));
   assert.deepEqual(designRoles, ["pi-design"]);
-  assert.deepEqual(acceptRoles, ["pi-accept"]);
+  assert.deepEqual(acceptRoles, ["project-accept"]);
   assert.deepEqual(stages, ["decision", "prd", "design", "pi", "simplify", "review", "push"]);
   assert.equal(stageSawOverride, true);
   assert.equal(workerSawOverride, true);
@@ -1043,6 +1011,7 @@ test("real Pi runs a pi-only delivery with project config overrides and rejects 
     "project/.agents/t-tools.json": JSON.stringify({
       $schema_version: 1,
       domains: ["core"],
+      supported_phases: ["implementation"],
       guides: {},
       protocols: {},
       custom: { protocols: { overrides: { "source:protocols/runtime-boundaries.md": "local:docs/local.md" } } },
@@ -1053,79 +1022,59 @@ test("real Pi runs a pi-only delivery with project config overrides and rejects 
   const err = await badClient.next(notice("Workflow:"));
   assert.match(err.message, /custom\.protocols\.overrides is forbidden/);
   assert.equal(requests.length, 0);
+
+  await rm(join(bad.project, ".agents", "t-tools.json"));
+  badClient.send({ type: "prompt", message: "/workflow missingcfg Add a change" });
+  const missingErr = await badClient.next(notice("Workflow:"));
+  assert.match(missingErr.message, /Missing supported_phases in \.agents\/t-tools\.json/);
+  assert.equal(requests.length, 0);
 });
 
-test("loadPhaseCatalog and validateActivePhases parse general and multi-stack protocols", async (t) => {
+test("loadPhaseCatalog builds phase catalog from .agents/t-tools.json supported_phases", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "pi-phase-catalog-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  await mkdir(join(dir, "protocols"), { recursive: true });
   await mkdir(join(dir, "agents"), { recursive: true });
-  for (const role of ["project-accept", "pi-accept", "web-demo-accept", "backend-accept", "frontend-accept", "extension-accept",
-    "miniapp-accept", "flutter-accept", "shopify-accept", "extension-demo-accept", "flutter-demo-accept",
-    "a-accept", "b-accept", "showcase-accept"]) {
-    await writeFile(join(dir, "agents", `${role}.md`), `# ${role}`);
-  }
+  await writeFile(join(dir, "agents", "project-accept.md"), "# project-accept");
+  await writeFile(join(dir, "agents", "web-demo-accept.md"), "# web-demo-accept");
 
-  await writeFile(join(dir, "protocols/task-phase-execution.md"), generalProtocol);
-  const general = await loadPhaseCatalog(dir);
-  assert.deepEqual(general.supported, ["implementation", "web-demo", "pi"]);
+  await assert.rejects(loadPhaseCatalog(dir, undefined), /Missing supported_phases in \.agents\/t-tools\.json/);
+  await assert.rejects(loadPhaseCatalog(dir, { supportedPhases: [] }), /Missing supported_phases in \.agents\/t-tools\.json/);
+
+  const general = await loadPhaseCatalog(dir, { supportedPhases: ["implementation", "pi", "web-demo"] });
+  assert.deepEqual(general.supported, ["implementation", "pi", "web-demo"]);
   assert.deepEqual(general.implementation, ["implementation", "pi"]);
   assert.deepEqual(general.demo, ["web-demo"]);
-  assert.deepEqual(general.acceptRoles, { implementation: "project-accept", pi: "pi-accept", "web-demo": "web-demo-accept" });
+  assert.deepEqual(general.acceptRoles, {
+    implementation: "project-accept",
+    pi: "project-accept",
+    "web-demo": "web-demo-accept",
+  });
+  assert.deepEqual(general.changeScope, { implementation: false, pi: false, web_demo: false });
 
-  await writeFile(join(dir, "protocols/task-phase-execution.md"), multiStackProtocol);
-  const multi = await loadPhaseCatalog(dir);
+  const multi = await loadPhaseCatalog(dir, {
+    supportedPhases: ["backend", "flutter", "web-demo", "extension-demo", "flutter-demo"],
+  });
+  assert.deepEqual(multi.implementation, ["backend", "flutter"]);
   assert.deepEqual(multi.demo, ["web-demo", "extension-demo", "flutter-demo"]);
-  assert.equal(multi.acceptRoles["flutter"], "flutter-accept");
-  assert.equal(multi.acceptRoles["flutter-demo"], "flutter-demo-accept");
-  assert.equal(multi.acceptRoles["shopify-app"], "shopify-accept");
-  assert.equal(multi.acceptRoles["shopify-extension"], "shopify-accept");
+  assert.equal(multi.acceptRoles["backend"], "project-accept");
+  assert.equal(multi.acceptRoles["flutter"], "project-accept");
+  assert.equal(multi.acceptRoles["web-demo"], "web-demo-accept");
+  assert.equal(multi.acceptRoles["extension-demo"], "project-accept");
+  assert.equal(multi.acceptRoles["flutter-demo"], "project-accept");
+  assert.deepEqual(multi.changeScope, {
+    backend: false, flutter: false, web_demo: false, extension_demo: false, flutter_demo: false,
+  });
 
   assert.deepEqual(validateActivePhases(["backend", "flutter", "flutter-demo"], multi), ["backend", "flutter", "flutter-demo"]);
   assert.throws(() => validateActivePhases(["flutter-demo", "flutter"], multi), /precede Demo/);
   assert.throws(() => validateActivePhases(["unknown"], multi), /Unsupported delivery phases/);
   assert.throws(() => validateActivePhases(["flutter", "flutter"], multi), /without duplicates/);
 
-  await writeFile(join(dir, "protocols/task-phase-execution.md"), [
-    "# Task Phase Execution Contract",
-    "## Phases",
-    "`supported_phases` 为 `impl-a`, `impl-b`, `impl-a-demo`, `impl-b-demo`。非Demo阶段为 `impl-a`, `impl-b`。Demo phases are `impl-a-demo`, `impl-b-demo`. The runner is `t-super-run`.",
-    "## Role Mapping",
-    "| phase | dev | test（按需） | accept |",
-    "| --- | --- | --- | --- |",
-    "| impl-a | a-dev | | a-accept |",
-    "| impl-b | b-dev | — | b-accept |",
-    "| impl-a-demo | a-dev | 不适用 | a-accept |",
-    "| impl-b-demo | b-dev | 不适用 | b-accept |",
-  ].join("\n"));
-  const hostile = await loadPhaseCatalog(dir);
-  assert.deepEqual(hostile.supported, ["impl-a", "impl-b", "impl-a-demo", "impl-b-demo"]);
-  assert.deepEqual(hostile.demo, ["impl-a-demo", "impl-b-demo"]);
-
-  await writeFile(join(dir, "protocols/task-phase-execution.md"), [
-    "# Task Phase Execution Contract",
-    "## Phases",
-    "`supported_phases` 为 `impl-a`, `showcase`。",
-    "## Role Mapping",
-    "| phase | dev | test（按需） | accept |",
-    "| --- | --- | --- | --- |",
-    "| impl-a | a-dev | | a-accept |",
-    "| showcase | showcase-dev | — | showcase-accept |",
-  ].join("\n"));
-  const fallback = await loadPhaseCatalog(dir);
-  assert.deepEqual(fallback.demo, ["showcase"]);
-  assert.deepEqual(fallback.implementation, ["impl-a"]);
-
-  await writeFile(join(dir, "protocols/task-phase-execution.md"), [
-    "# Task Phase Execution Contract",
-    "## Phases",
-    "`supported_phases` 为 `mobile`。",
-    "## Role Mapping",
-    "| phase | dev | test（按需） | accept |",
-    "| --- | --- | --- | --- |",
-    "| mobile | mobile-dev | mobile-test | mobile-accept |",
-  ].join("\n"));
-  await assert.rejects(loadPhaseCatalog(dir), /Missing accept role file for phase mobile/);
+  await rm(join(dir, "agents", "web-demo-accept.md"));
+  await assert.rejects(
+    loadPhaseCatalog(dir, { supportedPhases: ["implementation", "web-demo"] }),
+    /Missing accept role file for phase web-demo: agents\/web-demo-accept\.md/,
+  );
 });
 
 test("workflow model references resolve provider/id[:thinking] and fall back in order", () => {
@@ -1170,13 +1119,10 @@ test("the implementation gate can close without Demo and rejects altered review 
   const report = ".ai/quality/project-accept-smoke.md";
   const documents = [".ai/design/smoke.md"];
   const state = join(cwd, ".ai/super-run/smoke/.state.json");
-  const protocol = join(cwd, "protocols/task-phase-execution.md");
-  for (const path of [state, join(cwd, report), protocol]) await mkdir(dirname(path), { recursive: true });
+  for (const path of [state, join(cwd, report)]) await mkdir(dirname(path), { recursive: true });
   await mkdir(join(cwd, "agents"), { recursive: true });
   await writeFile(join(cwd, "agents/project-accept.md"), "# accept");
-  await writeFile(join(cwd, "agents/pi-accept.md"), "# accept");
   await writeFile(join(cwd, "agents/web-demo-accept.md"), "# accept");
-  await writeFile(protocol, generalProtocol);
   await writeFile(join(cwd, report), "Independent review");
   await writeFile(state, JSON.stringify({
     feature: "smoke", current_phase: null, active_phases: ["implementation"],
@@ -1189,7 +1135,7 @@ test("the implementation gate can close without Demo and rejects altered review 
   const receipt = { path: report, sha256: createHash("sha256").update("Independent review").digest("hex"), pending: [] };
   const pi = { exec: async () => ({ code: 0, stdout: JSON.stringify({ status: "passed", design_documents: documents }) }) };
   const run = { id: "smoke", cwd, source: cwd, stage: "implementation", reviews: { implementation: receipt } };
-  const catalog = await loadPhaseCatalog(cwd);
+  const catalog = await loadPhaseCatalog(cwd, { supportedPhases: ["implementation", "pi", "web-demo"] });
   assert.equal((await checkDeliveryPhase(pi, run, "implementation", catalog)).next, undefined);
   receipt.pending.push({ scenario: "Verify failure handling", owner: "accept", location: ".ai/check.log" });
   await assert.rejects(checkDeliveryPhase(pi, run, "implementation", catalog), /pending verification/);

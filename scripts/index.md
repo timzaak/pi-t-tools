@@ -13,4 +13,4 @@
 | 校验项目映射配置 | `uv run <t-tools-root>/scripts/resolve-project-config.py --project . --check` | 仓库根目录 | 已配置 t-tools 源与 `.agents/t-tools.json`，`uv` | 标准输出 JSON | 只读无写入 |
 | 检查包内容 | `npm pack --dry-run --ignore-scripts` | 仓库根目录 | Node.js、npm | 标准输出 | 无 tarball |
 
-Pi 按包清单直接加载 TypeScript 扩展。`t-push` 对本 pi 包的代码/配置变更按 `protocols/pi-project-contract.md` 选择本地检查；工作流推送使用目标分支的 Git 上游，工作流测试使用临时本地远端。
+Pi 按包清单直接加载 TypeScript 扩展。`t-push` 对本仓库的代码/配置变更统一执行本地 `scripts/ci.py`（转发至 `npm run check`）；工作流推送使用目标分支的 Git 上游，工作流测试使用临时本地远端。

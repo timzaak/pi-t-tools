@@ -18,15 +18,6 @@ export function message(error: unknown): string {
 /** Shared identifier grammar for t-tools phases, roles and modules. */
 export const slugPattern = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 
-/** Extract the body between a `## heading` line and the next `##` heading. */
-export function section(text: string, heading: string): string {
-  const match = new RegExp(`^##\\s+${heading}\\s*$`, "im").exec(text);
-  if (!match) return "";
-  const rest = text.slice(match.index + match[0].length);
-  const next = /^##\s+/m.exec(rest);
-  return next ? rest.slice(0, next.index) : rest;
-}
-
 export async function resolveSource(
   cwd: string, options: { models?: boolean } = {},
 ): Promise<{ root: string; models?: unknown }> {

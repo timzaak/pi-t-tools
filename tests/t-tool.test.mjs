@@ -71,17 +71,20 @@ test("Pi loads the package and routes t-tools commands", { timeout: 30_000 }, as
   await writeFile(projectConfig, JSON.stringify({
     $schema_version: 1,
     domains: ["core"],
+    supported_phases: ["implementation"],
     guides: { core: [{ path: "source:guides/core/quality.md", when: "before dev" }] },
     protocols: {},
     custom: { guides: { overrides: { "source:guides/core/quality.md": "local:docs/quality.md" } } },
   }));
   const mapped = await prompt("/t-tool t-example");
   assert.match(mapped.message, /Project routing config is active/);
+  assert.match(mapped.message, /supported_phases: implementation/);
   assert.match(mapped.message, /source:guides\/core\/quality\.md -> ".*docs\/quality\.md"/);
 
   await writeFile(projectConfig, JSON.stringify({
     $schema_version: 1,
     domains: ["core"],
+    supported_phases: ["implementation"],
     guides: {},
     protocols: {},
     custom: { protocols: { overrides: { "source:protocols/runtime-boundaries.md": "local:docs/quality.md" } } },

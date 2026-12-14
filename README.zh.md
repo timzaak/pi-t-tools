@@ -55,7 +55,7 @@ npm exec -- pi --approve
 
 ### 配置 t-tools 源
 
-从目标项目的根目录启动 Pi。扩展按 `CLAUDE_PLUGIN_ROOT`、`T_TOOLS_ROOT`、目标项目根目录的 `.agents/t-tools-source.json` 顺序查找源码。新机器可把 `T_TOOLS_ROOT` 设为本机 t-tools checkout 的绝对路径，也可以用 `t-init` 生成 `.agents/t-tools.json`（提交进 Git 的团队共享 guides/protocols 映射配置，支持 `custom.guides.overrides`、`custom.guides.append` 与 `custom.protocols.append`）和 `.agents/t-tools-source.json`（本机源码路径，已 gitignore）。目标项目存在 `.agents/t-tools.json` 时，`/t-tool` 与 `/workflow` 会按 `protocols/project-routing-contract.md` 校验配置（拒绝禁止的 `custom.protocols.overrides` 或缺失路径）并把解析后的映射和本地覆写注入 skill、阶段和只读子会话提示词；文件不存在时平滑回退到 `${CLAUDE_PLUGIN_ROOT}` 默认引用。`.agents/t-tools-source.json` 的 `models` 段可为工作流各阶段指定模型，见[按阶段选择模型](#按阶段选择模型)。
+从目标项目的根目录启动 Pi。扩展按 `CLAUDE_PLUGIN_ROOT`、`T_TOOLS_ROOT`、目标项目根目录的 `.agents/t-tools-source.json` 顺序查找源码。新机器可把 `T_TOOLS_ROOT` 设为本机 t-tools checkout 的绝对路径，也可以用 `t-init` 生成 `.agents/t-tools.json`（提交进 Git 的团队共享项目映射配置，声明 `supported_phases`、guides/protocols 映射以及 `custom.guides.overrides`、`custom.guides.append` 与 `custom.protocols.append`）和 `.agents/t-tools-source.json`（本机源码路径，已 gitignore）。目标项目存在 `.agents/t-tools.json` 时，`/t-tool` 与 `/workflow` 会按 `protocols/project-routing-contract.md` 校验配置（拒绝禁止的 `custom.protocols.overrides` 或缺失路径）并把解析后的映射和本地覆写注入 skill、阶段和只读子会话提示词；文件不存在时，`/t-tool` 对非阶段类 skill 回退到 `${CLAUDE_PLUGIN_ROOT}` 默认引用，而 `/workflow` 必须读取 `.agents/t-tools.json` 的 `supported_phases`，缺失时会停止并提示先运行 `t-init`。`.agents/t-tools-source.json` 的 `models` 段可为工作流各阶段指定模型，见[按阶段选择模型](#按阶段选择模型)。
 
 ### MCP 接入
 
@@ -98,7 +98,7 @@ Figma 素材转换所需的 `ffmpeg`、`ffprobe`、`svgo` 和 `kyz` 由 t-tools 
 
 模型引用使用 Pi 的 `provider/id` 格式，必须带 provider 前缀，可追加 `:thinking` 指定思考等级（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`）。可用模型以 Pi 中已登录或已配置凭据的为准，用 `/model` 查看列表。未写 `:thinking` 时沿用当前会话的思考等级。
 
-- `stages` 的键：`decision`、`research`、`prd`、`design`、`simplify`、`review`、`push`，以及当前 t-tools 源协议里的交付阶段 id（如 `backend`、`frontend`、`implementation`、`pi`、`web-demo`）。
+- `stages` 的键：`decision`、`research`、`prd`、`design`、`simplify`、`review`、`push`，以及目标项目 `.agents/t-tools.json` 的 `supported_phases` 声明的交付阶段 id（如 `backend`、`frontend`、`implementation`、`pi`、`web-demo`）。
 - `roles` 的键：`design`（模块设计起草）、`accept`（独立验收）、`simplify-reviewer`、`review-finder`、`review-verifier`，对应各阶段派发的只读子会话。
 - 解析顺序：`roles` 中该角色的配置，其次所在阶段在 `stages` 中的配置，再次 `default`，都没有时继承当前 Pi 会话的模型。
 
@@ -106,7 +106,7 @@ Figma 素材转换所需的 `ffmpeg`、`ffprobe`、`svgo` 和 `kyz` 由 t-tools 
 
 ## 工作流细节
 
-在启用了 Codemode 的 Pi 会话里给出任务 ID 和开发目标。目标只有全新任务才必须提供：会话内没有已保存的运行记录时，`/workflow <task-id>` 从该任务的决策、PRD 或设计产物接管，从推断出的阶段开始（decision、research、PRD 或 design，最深到设计），goal 缺省取产物标题。扩展从当前 `t-tools` 源的 `protocols/task-phase-execution.md` 解析适用阶段与角色，并在实现阶段与 Demo 阶段验收后自动提交并推送到当前分支已经配置的上游。推送使用目标项目的本地 CI。
+在启用了 Codemode 的 Pi 会话里给出任务 ID 和开发目标。目标只有全新任务才必须提供：会话内没有已保存的运行记录时，`/workflow <task-id>` 从该任务的决策、PRD 或设计产物接管，从推断出的阶段开始（decision、research、PRD 或 design，最深到设计），goal 缺省取产物标题。扩展从目标项目 `.agents/t-tools.json` 读取 `supported_phases`，按 `protocols/task-phase-execution.md` 的阶段类别规则解析验收角色，并在实现阶段与 Demo 阶段验收后自动提交并推送到当前分支已经配置的上游。推送使用目标项目的本地 CI。
 
 Pi 为立项、按需预研、PRD、技术设计、各交付阶段创建独立上下文，通过 `.ai/` 中的产物交接。设计阶段会在门禁中确认本次适用的交付阶段顺序（如 `implementation -> web-demo`，或仅做扩展包交付时的 `pi`）。需要人工裁决时，在原 Pi 会话的选择菜单或文本框里回答；工作流运行期间输入的文本作为指引注入当前阶段会话（无活跃阶段会话时排队给下一阶段）。模块设计、验收和代码审查可以派发给另外的只读子会话。
 

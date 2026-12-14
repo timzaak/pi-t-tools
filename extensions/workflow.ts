@@ -108,7 +108,7 @@ function stageGuide(run: Run, catalog: PhaseCatalog, targetPhase?: Phase): strin
     case "prd":
       return "Create or update the draft, close decisions, and run the skill's required validation.";
     case "design":
-      return `Determine the applicable delivery phases in execution order from protocols/task-phase-execution.md (supported: ${catalog.supported.join(", ")}). Use workflow_agent with kind design where independent module design is required. Pass the ordered applicable phases as phases to workflow_checkpoint.`;
+      return `Determine the applicable delivery phases in execution order from .agents/t-tools.json supported_phases and protocols/task-phase-execution.md (supported: ${catalog.supported.join(", ")}). Use workflow_agent with kind design where independent module design is required. Pass the ordered applicable phases as phases to workflow_checkpoint.`;
     case "simplify":
       return "Dispatch all four cleanup angles in one workflow_review_agents call and follow the cleanup contract. Pass the resulting report path as report to workflow_checkpoint. Pass noChanges: true only for the skill's NO_CHANGES result.";
     case "review":
@@ -649,12 +649,12 @@ export function registerWorkflow(pi: ExtensionAPI) {
         if (!pi.getAllTools().some((tool) => tool.name === "codemode")) throw new Error("Enable Pi Codemode.");
         const { root: source, models } = await resolveSource(ctx.cwd, { models: true });
         if (!await isFile(join(source, "README.md"))) throw new Error("The t-tools source README.md is missing.");
-        const catalog = await loadPhaseCatalog(source);
+        const projectConfig = await loadProjectConfig(ctx.cwd, source);
+        const catalog = await loadPhaseCatalog(source, projectConfig);
         const collisions = catalog.supported.filter((phase) => isBuiltinStage(phase));
         if (collisions.length) throw new Error(`Delivery phases collide with builtin stages: ${collisions.join(", ")}.`);
         const config = readModelConfig(models);
         validateModelConfig(ctx, config, [...Object.keys(builtinSkills), ...catalog.supported], ["design", "accept", ...qualityRoles]);
-        const projectConfig = await loadProjectConfig(ctx.cwd, source);
         if (saved && (saved.cwd !== ctx.cwd || saved.source !== source || !stageSkill(saved.stage, catalog))) {
           throw new Error("The saved workflow refers to a different project, source or stage.");
         }

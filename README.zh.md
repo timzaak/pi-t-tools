@@ -55,6 +55,14 @@ npm exec -- pi --approve
 
 ### 配置 t-tools 源
 
+还没有 checkout 时，先把仓库克隆到一个长期稳定的路径——它是所有 skill、协议和脚本的唯一来源：
+
+```text
+git clone git@github.com:timzaak/web-dev-skills.git ~/code/web-dev-skills
+```
+
+路径要保持稳定：它承担 `${CLAUDE_PLUGIN_ROOT}` 的角色，所有资源引用都从它解析。没有扩展机制的 agent 按 [use-in-other-agents.md](https://github.com/timzaak/web-dev-skills/blob/main/human/use-in-other-agents.md) 手工建 dispatcher 接入同一份 checkout；本 Pi 扩展原生注册 `/t-tool` 与 `/workflow` 并自行解析源码路径，不需要 dispatcher skill。
+
 从目标项目的根目录启动 Pi。扩展按 `CLAUDE_PLUGIN_ROOT`、`T_TOOLS_ROOT`、目标项目根目录的 `.agents/t-tools-source.json` 顺序查找源码。新机器可把 `T_TOOLS_ROOT` 设为本机 t-tools checkout 的绝对路径，也可以用 `t-init` 生成 `.agents/t-tools.json`（提交进 Git 的团队共享项目映射配置，声明 `supported_phases`、guides/protocols 映射以及 `custom.guides.overrides`、`custom.guides.append` 与 `custom.protocols.append`）和 `.agents/t-tools-source.json`（本机源码路径，已 gitignore）。目标项目存在 `.agents/t-tools.json` 时，`/t-tool` 与 `/workflow` 会按 `protocols/project-routing-contract.md` 校验配置（拒绝禁止的 `custom.protocols.overrides` 或缺失路径）并把解析后的映射和本地覆写注入 skill、阶段和只读子会话提示词；文件不存在时，`/t-tool` 对非阶段类 skill 回退到 `${CLAUDE_PLUGIN_ROOT}` 默认引用，而 `/workflow` 必须读取 `.agents/t-tools.json` 的 `supported_phases`，缺失时会停止并提示先运行 `t-init`。`.agents/t-tools-source.json` 的 `models` 段可为工作流各阶段指定模型，见[按阶段选择模型](#按阶段选择模型)。
 
 ### MCP 接入
@@ -78,7 +86,7 @@ Figma 素材转换所需的 `ffmpeg`、`ffprobe`、`svgo` 和 `kyz` 由 t-tools 
 
 ```json
 {
-  "root": "C:/code/ai/web-dev-skills",
+  "root": "/Users/you/code/web-dev-skills",
   "models": {
     "default": "anthropic/claude-sonnet-4-5",
     "stages": {

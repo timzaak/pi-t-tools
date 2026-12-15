@@ -55,6 +55,14 @@ From the target project's root, run `pi install <absolute path to this package> 
 
 ### Configure the t-tools source
 
+If you do not have a checkout yet, clone the repository to a stable path — it is the single source for every skill, protocol, and script:
+
+```text
+git clone git@github.com:timzaak/web-dev-skills.git ~/code/web-dev-skills
+```
+
+Keep that path stable: it takes the role of `${CLAUDE_PLUGIN_ROOT}` for all resource references. Agents without an extension mechanism route into the same checkout through the dispatcher described in [use-in-other-agents.md](https://github.com/timzaak/web-dev-skills/blob/main/human/use-in-other-agents.md); this Pi extension registers `/t-tool` and `/workflow` natively and resolves the checkout itself, so no dispatcher skill is needed.
+
 Start Pi from the target project's root. The extension looks for the source in this order: `CLAUDE_PLUGIN_ROOT`, `T_TOOLS_ROOT`, then `.agents/t-tools-source.json` in the target project root. On a new machine, set `T_TOOLS_ROOT` to the absolute path of your t-tools checkout, or run `t-init` to write `.agents/t-tools.json` (team-shared project config committed to Git, declaring `supported_phases`, guide/protocol mappings, and `custom.guides.overrides`, `custom.guides.append`, `custom.protocols.append`) and `.agents/t-tools-source.json` (machine-local source root, gitignored). When `.agents/t-tools.json` is present, `/t-tool` and `/workflow` validate it against `protocols/project-routing-contract.md` (rejecting forbidden `custom.protocols.overrides` or missing targets) and inject its resolved mapping and local overrides into skill, stage, and read-only worker prompts. Without `.agents/t-tools.json`, `/t-tool` falls back to `${CLAUDE_PLUGIN_ROOT}` defaults for non-phase skills, while `/workflow` requires `supported_phases` in `.agents/t-tools.json` and stops with a prompt to run `t-init` when missing. The `.agents/t-tools-source.json` file's `models` section assigns models to workflow stages; see [Per-stage models](#per-stage-models).
 
 ### MCP setup
@@ -78,7 +86,7 @@ Stages can run on different models. Put a `models` section next to `root` in the
 
 ```json
 {
-  "root": "C:/code/ai/web-dev-skills",
+  "root": "/Users/you/code/web-dev-skills",
   "models": {
     "default": "anthropic/claude-sonnet-4-5",
     "stages": {

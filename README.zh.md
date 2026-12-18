@@ -2,36 +2,19 @@
 
 [English](README.md)
 
-这个 Pi 扩展把 [t-tools](https://github.com/timzaak/web-dev-skills) 接入 Pi 会话。给出任务 ID 和开发目标，工作流把任务从需求带到交付：按需预研、PRD、技术设计、分阶段实现、独立验收，最后推送到当前分支已配置的上游。skill、阶段协议、角色规范和校验脚本都从本机同一份 t-tools 源解析。扩展把 skill 路径、源码根目录和原始参数交给当前 Pi 会话，阶段规则与状态由 t-tools 管理。
+这个 Pi 扩展把 [t-tools](https://github.com/timzaak/web-dev-skills) 接入 Pi 会话。给出任务 ID 和开发目标，工作流把任务从需求一路带到交付，并推送到当前分支已配置的上游。
 
-## 你能做什么
+## 为什么用它
 
-日常工作从三个入口进入。
-
-`/workflow` 端到端推进一个任务。各阶段（立项、按需预研、PRD、设计，以及设计门禁确认的交付阶段）在独立 Pi 上下文中执行，通过 `.ai/` 里的磁盘产物交接，长任务不会撑大单个会话，中断后进度也保留着：
-
-```text
-/workflow csv-export 给报表列表增加 CSV 导出，沿用当前筛选条件
-```
-
-阶段需要人工裁决时，问题出现在原 Pi 会话的选择菜单或文本框里，未作答会一直保留。运行期间直接输入的文本不会开启新对话轮次，而是作为追加指引注入正在运行的阶段会话，在下一回合边界生效，阶段消化后需重新过门禁。用 `/workflow csv-export --pause` 暂停；之后重新打开原会话，运行 `/workflow csv-export` 就能恢复待答问题或当前阶段。前置阶段在 Pi 之外（`/t-tool` 或其它 agent）完成时按产物接管而不是重跑：不带目标运行 `/workflow csv-export` 会从该任务的 `.ai/` 产物推断当前阶段继续，只有磁盘上没有任何决策、PRD 或设计产物时才必须提供目标。
-
-实现和测试由对应阶段完成，验收交给独立的只读会话，只读核查原始证据而不是重做一遍。每个实现阶段通过验收后，工作流依次运行 `t-simplify`、`t-review --fix` 和 `t-push`，推送到已配置的上游后再进入下一个适用阶段（如下一个实现阶段或 `web-demo`）。每个 Demo 阶段跳过 `t-review`，只运行 `t-simplify` 和 `t-push`。
-
-`/t-tool` 在当前会话调用配置源里的单个 skill 并透传原始参数，无参数时列出全部可用 skill：
-
-```text
-/t-tool t-how
-/t-tool t-decision sample-feature
-```
-
-自己完成规划和编码后，`/finish` 只对当前工作树变更跑质量收尾链：依次在各自独立会话执行 `t-simplify`、`t-review --fix`（读取前序 `t-simplify` 报告）和 `t-push`（远端确认推送）。交互与工作流的质量阶段一致：人工裁决出现在原会话，运行中输入的文本注入正在运行的阶段，评审角色派发给只读子会话。收尾链按设计不保留状态：阻塞、中断或问题未作答都会终止整链并提示，下一次 `/finish` 从 `t-simplify` 重新开始。评审范围（`.ai/` 之外）没有变更时拒绝启动；`/workflow` 与 `/finish` 运行期间互相拒绝：
-
-```text
-/finish
-```
-
-各阶段可以使用不同模型，按阶段和角色配置，见[按阶段选择模型](#按阶段选择模型)。Context7、Figma、Chrome DevTools 等 MCP 能力由 Codemode 在运行时发现。
+- **一条命令从目标到交付。** `/workflow csv-export 给报表列表增加 CSV 导出` 依次完成按需预研、PRD、技术设计、分阶段实现、独立验收和推送，全程不需要盯守。
+- **每个阶段都在独立 Pi 上下文中执行。** 各阶段通过 `.ai/` 里的磁盘产物交接，长任务不会撑大单个会话，中断后进度也保留：重新打开会话，`/workflow csv-export` 恢复待答问题或当前阶段。在 Pi 之外（`/t-tool` 或其它 agent）完成的阶段按产物接管，不会重跑。
+- **验收只核查原始证据。** 实现和测试由对应阶段完成，独立只读会话核查原始证据而不是重做一遍。每个实现阶段通过验收后，工作流依次运行 `t-simplify`、`t-review --fix` 和 `t-push`，再进入下一个适用阶段；Demo 阶段跳过 `t-review`。
+- **人工裁决不缺位。** 需要人拍板的问题出现在原 Pi 会话里，未作答会一直保留；运行期间输入的文本作为追加指引注入正在运行的阶段。
+- **一个岗位一个模型。** 各阶段、各角色可以配置不同模型——草稿用便宜的，评审用强的，见[按阶段选择模型](#按阶段选择模型)。
+- **唯一事实源。** skill、阶段协议、角色规范和校验脚本都从本机同一份 t-tools 源解析，目标项目的 `.agents/t-tools.json` 声明交付阶段和 guides/protocols 映射。
+- **MCP 按需接入。** Context7、Figma、Chrome DevTools、联网搜索等 MCP 能力由 Codemode 在运行时发现。
+- **代码自己写的？** `/finish` 只对当前工作树变更跑质量收尾链（`t-simplify` → `t-review --fix` → `t-push`），同样的独立会话与交互模型。
+- **单个 skill 随取随用。** `/t-tool <skill> [args...]` 透传原始参数调用任意 t-tools skill，无参数时列出全部。每个 skill 的具体用法见 [t-tools README](https://github.com/timzaak/web-dev-skills)。
 
 ## 快速开始
 
@@ -46,30 +29,30 @@
 
 在仓库根目录运行：
 
-```powershell
+```bash
 npm ci --ignore-scripts
 npm exec -- pi --approve
 ```
 
-`--approve` 让 Pi 在本次启动中加载项目的 `.pi/settings.json` 和 `.pi/mcp.json`。项目以 `codemode.mode: "only"` 运行，模型通过内置 Codemode 调用工具。Pi 的模型登录使用 `/login`，MCP 授权使用 `/mcp`。
+`--approve` 让 Pi 在本次启动中加载项目的 `.pi/settings.json` 和 `.pi/mcp.json`。项目以 `codemode.mode: "only"` 运行，模型通过内置 Codemode 调用工具。Pi 的模型登录使用 `/login`，MCP 授权使用 `/mcp`。然后直接开一个任务：
+
+```text
+/workflow sample-feature 给报表列表增加 CSV 导出，沿用当前筛选条件
+```
 
 ### 在其他项目使用
 
 从目标项目根目录运行 `pi install <本扩展包的绝对路径> --local`，按需合并本项目的 Codemode 设置和 MCP 配置，再配置 t-tools 源。
 
-## 配置
-
 ### 配置 t-tools 源
 
-还没有 checkout 时，先把仓库克隆到一个长期稳定的路径——它是所有 skill、协议和脚本的唯一来源：
+还没有 checkout 时，先把仓库克隆到一个长期稳定的路径——它是所有 skill、协议和脚本的唯一来源，并承担 `${CLAUDE_PLUGIN_ROOT}` 的角色：
 
 ```text
 git clone git@github.com:timzaak/web-dev-skills.git ~/code/web-dev-skills
 ```
 
-路径要保持稳定：它承担 `${CLAUDE_PLUGIN_ROOT}` 的角色，所有资源引用都从它解析。没有扩展机制的 agent 按 [use-in-other-agents.md](https://github.com/timzaak/web-dev-skills/blob/main/human/use-in-other-agents.md) 手工建 dispatcher 接入同一份 checkout；本 Pi 扩展原生注册 `/t-tool` 与 `/workflow` 并自行解析源码路径，不需要 dispatcher skill。
-
-从目标项目的根目录启动 Pi。扩展按 `CLAUDE_PLUGIN_ROOT`、`T_TOOLS_ROOT`、目标项目根目录的 `.agents/t-tools-source.json` 顺序查找源码。新机器可把 `T_TOOLS_ROOT` 设为本机 t-tools checkout 的绝对路径，也可以用 `t-init` 生成 `.agents/t-tools.json`（提交进 Git 的团队共享项目映射配置，声明 `supported_phases`、guides/protocols 映射以及 `custom.guides.overrides`、`custom.guides.append` 与 `custom.protocols.append`）和 `.agents/t-tools-source.json`（本机源码路径，已 gitignore）。目标项目存在 `.agents/t-tools.json` 时，`/t-tool`、`/workflow` 与 `/finish` 会按 `protocols/project-routing-contract.md` 校验配置（拒绝禁止的 `custom.protocols.overrides` 或缺失路径）并把解析后的映射和本地覆写注入 skill、阶段和只读子会话提示词；文件不存在时，`/t-tool` 与 `/finish` 回退到 `${CLAUDE_PLUGIN_ROOT}` 默认引用，而 `/workflow` 必须读取 `.agents/t-tools.json` 的 `supported_phases`，缺失时会停止并提示先运行 `t-init`。`.agents/t-tools-source.json` 的 `models` 段可为工作流各阶段指定模型，见[按阶段选择模型](#按阶段选择模型)。
+从目标项目的根目录启动 Pi。扩展按 `CLAUDE_PLUGIN_ROOT`、`T_TOOLS_ROOT`、目标项目根目录的 `.agents/t-tools-source.json` 顺序解析源码。`t-init` 负责生成两个 `.agents/` 文件：`t-tools.json`（团队共享、提交进 Git，声明 `supported_phases` 和 guides/protocols 映射，`/workflow` 必须依赖它）和 `t-tools-source.json`（本机生效、已 gitignore，存放源码根目录和可选的 `models` 段）。
 
 ### MCP 接入
 
@@ -82,9 +65,7 @@ git clone git@github.com:timzaak/web-dev-skills.git ~/code/web-dev-skills
 | Figma | 在 `/mcp` 里选择 `figma` 并授权。用一个你有权限的节点验证 `get_metadata`。素材工作流还依赖远程工具 `download_assets`。Figma 对客户端和账号有接入限制，以实际授权结果为准。 |
 | Chrome DevTools | 默认启用。连接后调用 `list_pages` 验证，不需要时在 `/mcp` 中停用。它启动独立的无头 Chrome，需要本机安装 Chrome。 |
 
-Figma 使用官方远程 OAuth 端点，授权信息由 Pi 保存在本机。服务器连接后，可在 Codemode 用 `describeNamespace("mcp__context7")`、`describeNamespace("mcp__figma")` 或 `searchTools()` 查到工具和参数。Codemode 的 JavaScript 调用名会把连字符转换为下划线，例如 `tools.mcp__context7__resolve_library_id(...)`。
-
-Figma 素材转换所需的 `ffmpeg`、`ffprobe`、`svgo` 和 `kyz` 由 t-tools 的素材指南配置。详见 [Pi MCP 文档](https://github.com/earendil-works/pi/blob/v1.8.0/packages/coding-agent/docs/mcp.md)、[Context7 接入文档](https://context7.com/docs/resources/all-clients) 和 [Figma 远程接入文档](https://developers.figma.com/docs/figma-mcp-server/remote-server-installation/)。
+服务器连接后，Codemode 用 `describeNamespace("mcp__context7")` 或 `searchTools()` 发现工具，JavaScript 调用名中连字符会转为下划线（如 `tools.mcp__context7__resolve_library_id(...)`）。Figma 远程 OAuth 的授权信息由 Pi 保存在本机。Figma 素材转换还需要 `ffmpeg`、`ffprobe`、`svgo` 和 `kyz`，由 t-tools 的素材指南配置。延伸阅读：[Pi MCP 文档](https://github.com/earendil-works/pi/blob/v1.8.0/packages/coding-agent/docs/mcp.md)、[Context7 接入文档](https://context7.com/docs/resources/all-clients) 和 [Figma 远程接入文档](https://developers.figma.com/docs/figma-mcp-server/remote-server-installation/)。
 
 ### 按阶段选择模型
 
@@ -110,39 +91,13 @@ Figma 素材转换所需的 `ffmpeg`、`ffprobe`、`svgo` 和 `kyz` 由 t-tools 
 }
 ```
 
-模型引用使用 Pi 的 `provider/id` 格式，必须带 provider 前缀，可追加 `:thinking` 指定思考等级（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`）。可用模型以 Pi 中已登录或已配置凭据的为准，用 `/model` 查看列表。未写 `:thinking` 时沿用当前会话的思考等级。
+模型引用使用 Pi 的 `provider/id` 格式，必须带 provider 前缀，可追加 `:thinking`（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`）指定思考等级。可用模型以 Pi 中已登录或已配置凭据的为准，用 `/model` 查看列表。未写 `:thinking` 时沿用当前会话的思考等级。
 
 - `stages` 的键：`decision`、`research`、`prd`、`design`、`simplify`、`review`、`push`，以及目标项目 `.agents/t-tools.json` 的 `supported_phases` 声明的交付阶段 id（如 `backend`、`frontend`、`implementation`、`pi`、`web-demo`）。其中 `simplify`、`review`、`push` 三个键同样配置 `/finish` 收尾链。
-- `roles` 的键：`design`（模块设计起草）、`accept`（独立验收）、`simplify-reviewer`、`review-finder`、`review-verifier`，对应各阶段派发的只读子会话。三个评审角色对 `/workflow` 和 `/finish` 同样适用。
+- `roles` 的键：`design`（模块设计起草）、`accept`（独立验收）、`simplify-reviewer`、`review-finder`、`review-verifier`，对应各阶段派发的只读子会话。
 - 解析顺序：`roles` 中该角色的配置，其次所在阶段在 `stages` 中的配置，再次 `default`，都没有时继承当前 Pi 会话的模型。
 
-`/workflow` 与 `/finish` 启动时会校验键名和每个模型是否可用，不合法时报告具体错误且不启动任何阶段；状态栏会显示当前阶段实际使用的模型。即使 `root` 来自环境变量，`models` 仍从该文件读取。该文件按机器生效且已被 Git 忽略，由 `t-init` 写入；`t-init` 重跑只更新 `root` 与 `revision`，保留 `models` 段。
-
-## 工作流细节
-
-在启用了 Codemode 的 Pi 会话里给出任务 ID 和开发目标。目标只有全新任务才必须提供：会话内没有已保存的运行记录时，`/workflow <task-id>` 从该任务的决策、PRD 或设计产物接管，从推断出的阶段开始（decision、research、PRD 或 design，最深到设计），goal 缺省取产物标题。扩展从目标项目 `.agents/t-tools.json` 读取 `supported_phases`，按 `protocols/task-phase-execution.md` 的阶段类别规则解析验收角色，并在实现阶段与 Demo 阶段验收后自动提交并推送到当前分支已经配置的上游。推送使用目标项目的本地 CI。
-
-Pi 为立项、按需预研、PRD、技术设计、各交付阶段创建独立上下文，通过 `.ai/` 中的产物交接。设计阶段会在门禁中确认本次适用的交付阶段顺序（如 `implementation -> web-demo`，或仅做扩展包交付时的 `pi`）。需要人工裁决时，在原 Pi 会话的选择菜单或文本框里回答；工作流运行期间输入的文本作为指引注入当前阶段会话（无活跃阶段会话时排队给下一阶段）。模块设计、验收和代码审查可以派发给另外的只读子会话。
-
-每个实现阶段完成实现、测试和独立验收后，各自依次运行 `t-simplify`、`t-review --fix`（读取前序 `t-simplify` 报告）和 `t-push`。远端确认提交后，按设计继续下一个适用阶段（下一个实现阶段或 `web-demo` 等 Demo 阶段）。Demo 阶段完成独立验收后，跳过 `t-review`，只运行 `t-simplify` 和自动执行 `t-push`。目标项目应在 Git 中忽略本地 `.ai/` 草稿和证据。正式 PRD 发布通过下方入口单独触发。
-
-运行期间输入文本会把指引推入正在运行的阶段，而不是开启独立对话轮次；按 Esc 或运行 `/workflow <task-id> --pause` 可暂停。取消、退出或遇到阻塞后，重新打开原 Pi 会话运行 `/workflow <task-id>`，恢复待答问题或当前阶段。推送失败时保留 t-push 的恢复记录，重试使用同一次推送会话。
-
-## 手动调用阶段
-
-```text
-/t-tool
-/t-tool t-how
-/t-tool t-decision sample-feature
-/t-tool t-prd sample-feature
-/t-tool t-design sample-feature
-/t-tool t-super-run sample-feature --phase implementation
-/t-tool t-prd-publish sample-feature
-```
-
-这些命令对应同一功能的各个阶段。按阶段检查输入、处理发现的问题，并保留 `.ai/` 中的工作流状态和验证证据。需要逐项审阅计划时，可选用 `t-task` 和 `t-run`。提交推送对应 `t-push`，需要先设置目标分支的远端跟踪。
-
-无参数的 `/t-tool` 会列出可用 skill。
+`/workflow` 与 `/finish` 启动时会校验键名和每个模型是否可用，不合法时报告具体错误且不启动任何阶段；状态栏会显示当前阶段实际使用的模型。即使 `root` 来自环境变量，`models` 仍从该文件读取。该文件按机器生效且已被 Git 忽略，由 `t-init` 写入；重跑 `t-init` 只更新 `root` 与 `revision`，保留 `models` 段。
 
 ## 开发
 

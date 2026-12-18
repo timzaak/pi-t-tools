@@ -2,23 +2,27 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { Type } from "typebox";
-import { loadProjectConfig, type ProjectConfig, type ProjectConfigFilter } from "./project-config.ts";
-import { hasSkill, isFile, message, resolveSource, skillPrompt, toPosix } from "./t-tools-source.ts";
-import { draftModule, qualityRole, qualityRoles, reviewChanges, reviewPhase, type PendingVerification, type ReviewReceipt } from "./workflow-agent.ts";
+import type { ProjectConfig, ProjectConfigFilter } from "./project-config.ts";
+import { hasSkill, isFile, message, skillPrompt, toPosix } from "./t-tools-source.ts";
+import { draftModule, reviewPhase, type PendingVerification, type ReviewReceipt } from "./workflow-agent.ts";
+import { anyRunActive, registerRunGuards, registerRunProbe } from "./workflow-busy.ts";
 import { formatSelection, readModelConfig, selectModel, validateModelConfig, type ModelConfig, type Selection } from "./workflow-models.ts";
-import { checkNoQualityChanges, checkQualityReport, pushVerifiedChanges, worktreeFingerprint } from "./workflow-delivery.ts";
+import { checkQualityGate, pushVerifiedChanges, worktreeFingerprint } from "./workflow-delivery.ts";
 import {
   checkDeliveryPhase, designDocuments, inferAdoption, isDemoPhase, loadPhaseCatalog, nextStage, validateActivePhases,
   type Phase, type PhaseCatalog,
 } from "./workflow-gates.ts";
 import { capText, formatWorkflowHeader, WorkflowProgress, workflowStatusKey } from "./workflow-progress.ts";
 import { runStageSession, type StageSession } from "./workflow-session.ts";
-import { addStageUsage, formatUsageSummary, toStageUsage, type ChildSessionStats, type StageUsage } from "./workflow-usage.ts";
+import { addStageUsage, appendChildUsage, formatUsageSummary, toStageUsage, type ChildSessionStats, type StageUsage } from "./workflow-usage.ts";
+import {
+  ask, isQualityStage, modelConfigKeys, qualityConfigFilter, qualityPromptTail, qualitySkills, qualityStageGuide,
+  registerAskTool, registerReviewAgentsTool, resolveStageRuntime, simplifyReportPrompt, type Question,
+} from "./workflow-quality.ts";
 
 type BuiltinStage = "decision" | "research" | "prd" | "design" | "simplify" | "review" | "push";
 type Stage = BuiltinStage | Phase;
 type DeliveryBatch = "implementation" | "demo";
-type Question = { question: string; options?: string[] };
 type Answer = { question: string; answer: string };
 type Status = "running" | "waiting" | "paused" | "finished";
 type Run = {
@@ -49,7 +53,7 @@ type Run = {
 const entryType = "t-tools-workflow-v1";
 const builtinSkills: Record<BuiltinStage, string> = {
   decision: "t-decision", research: "t-tech-research", prd: "t-prd", design: "t-design",
-  simplify: "t-simplify", review: "t-review", push: "t-push",
+  ...qualitySkills,
 };
 
 function isBuiltinStage(stage: Stage): stage is BuiltinStage {
@@ -110,11 +114,9 @@ function stageGuide(run: Run, catalog: PhaseCatalog, targetPhase?: Phase): strin
     case "design":
       return `Determine the applicable delivery phases in execution order from .agents/t-tools.json supported_phases and protocols/task-phase-execution.md (supported: ${catalog.supported.join(", ")}). Use workflow_agent with kind design where independent module design is required. Pass the ordered applicable phases as phases to workflow_checkpoint.`;
     case "simplify":
-      return "Dispatch all four cleanup angles in one workflow_review_agents call and follow the cleanup contract. Pass the resulting report path as report to workflow_checkpoint. Pass noChanges: true only for the skill's NO_CHANGES result.";
     case "review":
-      return "Read the preceding simplify report if present to understand recent cleanup changes and any correctness leads. Dispatch each required finder wave together through workflow_review_agents and dispatch independent verifier batches using the same tool. Follow the review contract. Complete --fix and resolve any pending verification or fixes before checkpointing with the report path. Pass noChanges: true only for the skill's NO_CHANGES result.";
     case "push":
-      return "Perform t-push preparation, including comment audit and summarizing the actual diff. Instead of generating a CI session or calling push.py directly, call workflow_push with the commit message. The extension runs the selected t-tools script with the saved CI session. If a check fails, diagnose it and use the same tool after a fix. Checkpoint only after the tool confirms the push.";
+      return qualityStageGuide(run.stage);
     default:
       if (isDemoPhase(catalog, run.stage)) {
         return `Execute the ${run.stage} phase and use workflow_agent with kind accept to independently review it, including all applicable upstream verification scenarios.`;
@@ -125,18 +127,6 @@ function stageGuide(run: Run, catalog: PhaseCatalog, targetPhase?: Phase): strin
 
 // Re-exported for existing importers such as t-tool.ts; the implementation lives in t-tools-source.ts.
 export { message };
-
-async function ask(ctx: ExtensionContext, pending: Question, signal?: AbortSignal): Promise<string | undefined> {
-  if (!ctx.hasUI) return;
-  const dialog = { signal };
-  if (pending.options?.length) {
-    const items = pending.options.map((option, index) => `${index + 1}. ${option}`);
-    const other = "Other — type an answer";
-    const selected = await ctx.ui.select(pending.question, [...items, other], dialog);
-    if (selected !== other) return pending.options[items.indexOf(selected ?? "")];
-  }
-  return (await ctx.ui.input(pending.question, undefined, dialog))?.trim() || undefined;
-}
 
 function stageConfigFilter(stage: Stage, targetPhase?: Phase): ProjectConfigFilter {
   switch (stage) {
@@ -149,9 +139,8 @@ function stageConfigFilter(stage: Stage, targetPhase?: Phase): ProjectConfigFilt
       return {};
     case "simplify":
     case "review":
-      return { guideTopics: ["core"], protocolStages: ["core", "quality"] };
     case "push":
-      return { guideTopics: ["core"], protocolStages: ["core", "quality"] };
+      return qualityConfigFilter;
     default: {
       const phase = targetPhase ?? stage;
       return { guideTopics: ["core", phase], protocolStages: ["core", "execution", phase] };
@@ -173,19 +162,16 @@ function stagePrompt(run: Run, catalog: PhaseCatalog, projectConfig?: ProjectCon
     stageGuide(run, catalog, targetPhase),
     ...(run.phases?.length && isDeliveryStage(run.stage, catalog)
       ? [`Confirmed delivery phases from design (in order): ${JSON.stringify(run.phases)}.`] : []),
-    ...(run.stage === "review" && run.simplifyReport
-      ? [`Preceding simplify report to read before reviewing: ${JSON.stringify(run.simplifyReport)}.`] : []),
+    ...(run.stage === "review" ? simplifyReportPrompt(run.simplifyReport) : []),
     ...(answers.length ? [`Latest user decision and other answers for this stage to reconcile with the decision log: ${JSON.stringify(answers)}.`] : []),
     ...(run.notes?.length ? [`User guidance queued mid-run; apply it to this stage and reconcile it with the decision log: ${JSON.stringify(run.notes)}.`] : []),
-    ...(run.stage === "review" || run.stage === "simplify" ? [
-      "workflow_review_agents replaces Agent. For each task give the role, the full angle instructions and a handoff with the exact reviewed paths and readable full diff or excerpts as required. Workers cannot run a shell. Save large diff or versioned file inputs under .ai/ when they cannot read them directly.",
-    ] : []),
-    "Use Codemode tools.workflow_ask({ question, options }) for required user decisions. An unanswered question blocks dependent work.",
-    run.stage === "design"
-      ? 'After carrying out this skill, call tools.workflow_checkpoint({ outcome: "completed", phases: [...] }) with the ordered applicable delivery phases and finish the turn. For a genuine blocker call tools.workflow_checkpoint({ outcome: "blocked", reason }).'
-      : 'After carrying out this skill, call tools.workflow_checkpoint({ outcome: "completed" }) and finish the turn. For a genuine blocker call tools.workflow_checkpoint({ outcome: "blocked", reason }).',
-    run.stage === "push" ? "Use workflow_push for all commit and push operations. Leave formal document publishing to its explicit entry point."
-      : "Leave commits, pushes and formal document publishing to their designated workflow steps or entry points.",
+    ...(isQualityStage(run.stage) ? qualityPromptTail(run.stage) : [
+      "Use Codemode tools.workflow_ask({ question, options }) for required user decisions. An unanswered question blocks dependent work.",
+      run.stage === "design"
+        ? 'After carrying out this skill, call tools.workflow_checkpoint({ outcome: "completed", phases: [...] }) with the ordered applicable delivery phases and finish the turn. For a genuine blocker call tools.workflow_checkpoint({ outcome: "blocked", reason }).'
+        : 'After carrying out this skill, call tools.workflow_checkpoint({ outcome: "completed" }) and finish the turn. For a genuine blocker call tools.workflow_checkpoint({ outcome: "blocked", reason }).',
+      "Leave commits, pushes and formal document publishing to their designated workflow steps or entry points.",
+    ]),
   ].join("\n\n");
 }
 
@@ -280,6 +266,9 @@ function formatWorkflowPlan(
 }
 
 export function registerWorkflow(pi: ExtensionAPI) {
+  // The shared probe/guard registry lets /finish refuse to start alongside a run without either module importing the other.
+  registerRunProbe(() => active !== undefined);
+  registerRunGuards(pi, () => active);
   let active: {
     run: Run; controller: AbortController; task: Promise<void>;
     progress?: WorkflowProgress; session?: StageSession; invalidateGate?: () => void;
@@ -293,7 +282,7 @@ export function registerWorkflow(pi: ExtensionAPI) {
   }
 
   function show(run: Run, ctx: ExtensionContext) {
-    ctx.ui.setStatus(workflowStatusKey, run.status === "finished" ? undefined : formatWorkflowHeader(run.id, run.stage, run.status, run.stageModel));
+    ctx.ui.setStatus(workflowStatusKey, run.status === "finished" ? undefined : formatWorkflowHeader(`Workflow ${run.id}`, run.stage, run.status, run.stageModel));
   }
 
   function answered(run: Run, pending: Question, answer: string) {
@@ -318,19 +307,7 @@ export function registerWorkflow(pi: ExtensionAPI) {
       run.usage = { ...run.usage, [stage]: addStageUsage(run.usage?.[stage], toStageUsage(stats, formatSelection(selection) || undefined)) };
       // Saved immediately: a pause after "waiting" writes no further snapshot, so the stage's cost must not ride it.
       save(run, {});
-      // The documented subagent channel: the parent session's footer and /session totals count workflow child sessions.
-      pi.appendUsage({
-        kind: "workflow",
-        provider: selection.model?.provider ?? "workflow",
-        model: selection.model?.id ?? "unknown",
-        usage: {
-          input: stats.tokens.input, output: stats.tokens.output,
-          cacheRead: stats.tokens.cacheRead, cacheWrite: stats.tokens.cacheWrite,
-          totalTokens: stats.tokens.total,
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: stats.cost },
-        },
-        note,
-      });
+      appendChildUsage(pi, selection, note, stats);
     };
     while (true) {
       signal.throwIfAborted();
@@ -370,16 +347,11 @@ export function registerWorkflow(pi: ExtensionAPI) {
 
       const check = async (): Promise<{ next?: Stage; activePhases?: Phase[] }> => {
         if (stage === "simplify" || stage === "review") {
-          if (reviewReport.report) await checkQualityReport(run, stage, reviewReport.report, qualitySince, signal);
-          else if (reviewReport.noChanges) await checkNoQualityChanges(pi, run, signal);
-          else throw new Error("Provide the quality report or a NO_CHANGES result.");
+          await checkQualityGate(pi, run, stage, reviewReport, { qualitySince }, signal);
           return {};
         }
         if (stage === "push") {
-          if (!pushedFingerprint) throw new Error("t-push has not confirmed a remote commit in this attempt.");
-          if (await worktreeFingerprint(pi, run, signal) !== pushedFingerprint) {
-            throw new Error("The working tree changed after the push completed.");
-          }
+          await checkQualityGate(pi, run, stage, reviewReport, { pushedFingerprint }, signal);
           return checkDeliveryPhase(pi, run, settledDeliveryPhase(), catalog, signal);
         }
         if (targetPhase) {
@@ -399,26 +371,15 @@ export function registerWorkflow(pi: ExtensionAPI) {
         active.invalidateGate = session ? () => { passed = false; } : undefined;
       };
       await runStageSession(pi, ctx, (child) => {
-        child.registerTool({
-          name: "workflow_ask", label: "Ask for a workflow decision", description: "Ask the user to resolve a decision.",
-          exposure: "codemode", executionMode: "sequential",
-          parameters: Type.Object({
-            question: Type.String({ minLength: 1 }),
-            options: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 2, maxItems: 3 })),
-          }),
-          async execute(_id, pending, toolSignal, _update, childCtx) {
+        registerAskTool(child, ctx, {
+          stage, progress, signal,
+          onWaiting: (pending) => {
             save(run, { status: "waiting", pending });
             show(run, ctx);
-            progress.setWaiting(pending.question, stage);
-            const answer = await ask(ctx, pending, toolSignal ?? signal);
-            if (!answer || signal.aborted || toolSignal?.aborted) {
-              childCtx.abort();
-              return { content: [{ type: "text", text: "Waiting for the user." }], details: { status: "unanswered" } };
-            }
+          },
+          onAnswered: (pending, answer) => {
             answered(run, pending, answer);
             show(run, ctx);
-            progress.setResumed();
-            return { content: [{ type: "text", text: answer }], details: { status: "answered", answer } };
           },
         });
 
@@ -474,31 +435,8 @@ export function registerWorkflow(pi: ExtensionAPI) {
           },
         });
 
-        if (stage === "simplify" || stage === "review") child.registerTool({
-          name: "workflow_review_agents", label: "Run independent code reviewers",
-          description: "Dispatch one wave of read-only t-tools review roles in parallel with isolated context.",
-          exposure: "codemode", executionMode: "sequential",
-          parameters: Type.Object({ tasks: Type.Array(Type.Object({
-            role: qualityRole, handoff: Type.String({ minLength: 1 }),
-          }), { minItems: 1, maxItems: 8 }) }),
-          async execute(_id, { tasks }, toolSignal) {
-            const allowed = stage === "simplify" ? ["simplify-reviewer"] : ["review-finder", "review-verifier"];
-            if (tasks.some((task) => !allowed.includes(task.role))) throw new Error("Use the review roles for the active skill.");
-            const results = await Promise.allSettled(tasks.map(({ role, handoff }, index) => {
-              const roleSelection = selectModel(ctx, config, stage, role) ?? selection;
-              return reviewChanges(
-                ctx, roleSelection, run.source, role, handoff,
-                projectConfig, toolSignal ?? signal, progress, `[${index + 1}/${tasks.length}] ${role}`,
-                (stats) => {
-                  recordUsage(stage, roleSelection, role, stats);
-                  progress.addStageUsage(toStageUsage(stats));
-                },
-              );
-            }));
-            const output = results.map((result) => result.status === "fulfilled"
-              ? { result: result.value } : { error: message(result.reason) });
-            return { content: [{ type: "text", text: JSON.stringify(output) }], details: output };
-          },
+        if (stage === "simplify" || stage === "review") registerReviewAgentsTool(child, ctx, {
+          stage, source: run.source, projectConfig, config, selection, signal, progress, recordUsage,
         });
 
         if (stage === "push") child.registerTool({
@@ -626,7 +564,7 @@ export function registerWorkflow(pi: ExtensionAPI) {
         else ctx.ui.notify(`Workflow ${id} is not running.`, "info");
         return;
       }
-      if (active || !ctx.isIdle()) {
+      if (anyRunActive() || !ctx.isIdle()) {
         ctx.ui.notify("Wait for the current Pi turn or workflow before starting another.", "warning");
         return;
       }
@@ -645,16 +583,13 @@ export function registerWorkflow(pi: ExtensionAPI) {
         if (!saved && !finalGoal) {
           throw new Error("Provide a goal for a new workflow.");
         }
-        if (!ctx.model) throw new Error("Select a configured Pi model.");
-        if (!pi.getAllTools().some((tool) => tool.name === "codemode")) throw new Error("Enable Pi Codemode.");
-        const { root: source, models } = await resolveSource(ctx.cwd, { models: true });
-        if (!await isFile(join(source, "README.md"))) throw new Error("The t-tools source README.md is missing.");
-        const projectConfig = await loadProjectConfig(ctx.cwd, source);
+        const { source, models, projectConfig } = await resolveStageRuntime(pi, ctx);
         const catalog = await loadPhaseCatalog(source, projectConfig);
         const collisions = catalog.supported.filter((phase) => isBuiltinStage(phase));
         if (collisions.length) throw new Error(`Delivery phases collide with builtin stages: ${collisions.join(", ")}.`);
         const config = readModelConfig(models);
-        validateModelConfig(ctx, config, [...Object.keys(builtinSkills), ...catalog.supported], ["design", "accept", ...qualityRoles]);
+        const keys = modelConfigKeys(catalog);
+        validateModelConfig(ctx, config, keys.stages, keys.roles);
         if (saved && (saved.cwd !== ctx.cwd || saved.source !== source || !stageSkill(saved.stage, catalog))) {
           throw new Error("The saved workflow refers to a different project, source or stage.");
         }
@@ -669,7 +604,7 @@ export function registerWorkflow(pi: ExtensionAPI) {
         };
         const sessionFile = ctx.sessionManager.getSessionFile();
         const needsAnchor = sessionFile && !await isFile(sessionFile);
-        if (active || !ctx.isIdle()) throw new Error("Wait for the current Pi turn or workflow before starting another.");
+        if (anyRunActive() || !ctx.isIdle()) throw new Error("Wait for the current Pi turn or workflow before starting another.");
         const mode = saved ? "resumed" : adopted ? "adopted" : "new";
         const plan = formatWorkflowPlan(run, mode, ctx, config, catalog);
         if (adopted) {
@@ -681,7 +616,7 @@ export function registerWorkflow(pi: ExtensionAPI) {
             return { consume: true };
           }
         });
-        const progress = new WorkflowProgress(ctx, id);
+        const progress = new WorkflowProgress(ctx, `Workflow ${id}`);
         const task = Promise.resolve().then(async () => {
           if (needsAnchor) {
             // Pi persists custom entries only after the parent session has a conversation message.
@@ -761,7 +696,8 @@ export function registerWorkflow(pi: ExtensionAPI) {
   });
   pi.on("agent_settled", () => { anchor?.done(); });
   pi.on("input", async (event, ctx) => {
-    if (!active || event.text === anchor?.prompt) return;
+    // Extension-sourced messages (for example a /t-tool skill prompt) are not user guidance.
+    if (!active || event.source === "extension" || event.text === anchor?.prompt) return;
     const text = event.text.trim();
     if (!text) return { action: "handled" };
     const { run } = active;
@@ -782,13 +718,5 @@ export function registerWorkflow(pi: ExtensionAPI) {
       ctx.ui.notify(`Guidance queued for stage ${run.stage}.${suffix}`, "info");
     }
     return { action: "handled" };
-  });
-  pi.on("session_before_tree", () => active ? { cancel: true } : undefined);
-  pi.on("session_before_switch", () => active ? { cancel: true } : undefined);
-  pi.on("session_before_fork", () => active ? { cancel: true } : undefined);
-  pi.on("session_shutdown", async () => {
-    const current = active;
-    current?.controller.abort();
-    await current?.task;
   });
 }

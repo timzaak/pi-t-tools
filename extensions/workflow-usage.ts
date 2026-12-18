@@ -1,3 +1,6 @@
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { Selection } from "./workflow-models.ts";
+
 /**
  * What `AgentSession.getSessionStats()` returns, read structurally so the extension does not
  * depend on the package root exporting `SessionStats`.
@@ -27,6 +30,26 @@ export type StageUsage = {
 
 export function toStageUsage(stats: ChildSessionStats, model?: string): StageUsage {
   return { ...stats.tokens, cost: stats.cost, ...(model ? { model } : {}) };
+}
+
+/**
+ * Report one child stage session's usage on the documented subagent channel so the parent
+ * session's footer and /session totals count it. The per-field provider cost stays zero
+ * because the session's own cost is already carried in stats.cost.
+ */
+export function appendChildUsage(pi: ExtensionAPI, selection: Selection, note: string, stats: ChildSessionStats): void {
+  pi.appendUsage({
+    kind: "workflow",
+    provider: selection.model?.provider ?? "workflow",
+    model: selection.model?.id ?? "unknown",
+    usage: {
+      input: stats.tokens.input, output: stats.tokens.output,
+      cacheRead: stats.tokens.cacheRead, cacheWrite: stats.tokens.cacheWrite,
+      totalTokens: stats.tokens.total,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: stats.cost },
+    },
+    note,
+  });
 }
 
 export function messageUsage(usage: MessageUsage): StageUsage {

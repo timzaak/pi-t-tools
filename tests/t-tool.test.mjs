@@ -17,7 +17,6 @@ test("Pi loads the package and routes t-tools commands", { timeout: 30_000 }, as
   await mkdir(join(project, ".pi"), { recursive: true });
   await mkdir(join(project, ".agents"));
   await mkdir(join(project, "docs"));
-  await mkdir(join(source, ".claude-plugin"), { recursive: true });
   await mkdir(join(source, "skills", "t-example"), { recursive: true });
   await mkdir(join(source, "skills", "t-init"), { recursive: true });
   await mkdir(join(source, "skills", "t-empty"));
@@ -25,7 +24,6 @@ test("Pi loads the package and routes t-tools commands", { timeout: 30_000 }, as
   await writeFile(join(project, ".pi", "settings.json"), JSON.stringify({ packages: [packageRoot] }));
   await writeFile(sourceConfig, JSON.stringify({ root: source }));
   await writeFile(join(project, "docs", "quality.md"), "# Local quality override\n");
-  await writeFile(join(source, ".claude-plugin", "plugin.json"), '{"name":"t-tools"}');
   await writeFile(join(source, "guides", "core", "quality.md"), "# Source quality\n");
   await writeFile(skill, "---\nname: t-example\ndescription: Smoke test skill\n---\n");
   await writeFile(initSkill, "---\nname: t-init\ndescription: Init skill\n---\n");

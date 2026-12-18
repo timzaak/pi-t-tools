@@ -19,8 +19,8 @@
 
 ## Pi 扩展与工作流约束
 
-- `/t-tool` 用于执行单个 skill，`/workflow` 用于推进已授权的阶段。一次工作流的 skill、阶段协议、角色规范和校验脚本都从同一份 t-tools 源解析；目标项目存在 `.agents/t-tools.json` 时按 `protocols/project-routing-contract.md` 校验并注入适用指南、协议与本地覆写/追加（`custom.protocols.overrides` 禁止）。
+- `/t-tool` 用于执行单个 skill，`/workflow` 用于推进已授权的阶段，`/finish` 用于对当前工作树变更一次性跑无状态质量收尾链（`t-simplify` → `t-review --fix` → `t-push`，三阶段各自独立会话，阻塞/中断/未作答即终止整链，重跑从头开始，与 `/workflow` 双向互斥，评审范围 `.ai/` 除外无变更时拒绝启动）。一次工作流的 skill、阶段协议、角色规范和校验脚本都从同一份 t-tools 源解析；目标项目存在 `.agents/t-tools.json` 时按 `protocols/project-routing-contract.md` 校验并注入适用指南、协议与本地覆写/追加（`custom.protocols.overrides` 禁止）。
 - 用项目已有配置和 Codemode 发现 MCP 工具。所需能力不可用时，保留阶段状态并指出缺少的能力。
 - 推进阶段以 t-tools 的实际产物和证据为准。各阶段使用独立 Pi 上下文，通过磁盘产物交接。需要人工裁决时保留待答状态；运行期间输入的文本作为追加指引注入当前阶段会话（下一回合边界生效，无活跃会话时排队给下一阶段），阶段消化后重新过门禁。推进位置和问题随原 Pi 会话恢复，项目阶段状态仍由 t-tools 管理。会话内无运行记录时，`/workflow <task-id>` 依据 `.ai/` 已有产物推断阶段并接管（最深到设计，文件存在性判定，权威校验留给阶段门禁），goal 缺省从产物标题推导。
-- 阶段会话与只读子会话的模型从目标项目 `.agents/t-tools-source.json` 的 `models` 段解析，引用格式为 `provider/id[:thinking]`，顺序为角色、所在阶段、`default`，均未配置时继承当前 Pi 会话的模型。`/workflow` 启动时校验键名与模型可用性，不合法则不启动。
+- 阶段会话与只读子会话的模型从目标项目 `.agents/t-tools-source.json` 的 `models` 段解析，引用格式为 `provider/id[:thinking]`，顺序为角色、所在阶段、`default`，均未配置时继承当前 Pi 会话的模型。`/workflow` 与 `/finish` 启动时校验键名与模型可用性，不合法则不启动。
 - 实现和测试由对应阶段的会话执行，独立验收会话只读核查原始证据。项目的 `supported_phases` 必须由目标项目 `.agents/t-tools.json` 声明（无插件默认阶段集，缺失时阻断 `/workflow`），角色映射按 `protocols/task-phase-execution.md` 的阶段类别规则解析（`web-demo` 用 `web-demo-accept`，实现阶段与其他自定义 `*-demo` 用 `project-accept`），并由设计阶段门禁确认本次适用阶段。`/workflow` 在每个实现阶段验收后各自依次运行 `t-simplify`、`t-review --fix`（读取前序 `t-simplify` 报告）和 `t-push`，远端确认推送后再进入下一个适用阶段；Demo 阶段验收后跳过 `t-review`，仅运行 `t-simplify` 和 `t-push`。正式文档发布仍由用户单独触发。

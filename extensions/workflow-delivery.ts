@@ -3,7 +3,7 @@ import { readFile, realpath, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseJson } from "./t-tools-source.ts";
 
-type Project = { cwd: string; source: string };
+export type Project = { cwd: string; source: string };
 // Real t-tools scripts/push.py emits "sha256:<64 hex>"; accept bare 64-hex for older checkouts.
 const fingerprintPattern = /^(?:sha256:)?[a-f0-9]{64}$/;
 const fixesHeadingPattern = /^##\s+Fixes(?:\s*[（(][^）)\r\n]*[）)])?\s*$/im;
@@ -56,23 +56,55 @@ export async function checkQualityReport(
   }
 }
 
-export async function checkNoQualityChanges(pi: ExtensionAPI, run: Project, signal?: AbortSignal) {
+/**
+ * Whether the review scope (the worktree against the merge base, excluding .ai/) still has
+ * tracked or untracked changes. Shared by the NO_CHANGES gate and the /finish precheck.
+ */
+export async function reviewScopeDirty(pi: ExtensionAPI, cwd: string, signal?: AbortSignal): Promise<boolean> {
   let base: string | undefined;
   for (const ref of ["@{upstream}", "main", "HEAD^"]) {
-    const result = await pi.exec("git", ["rev-parse", "--verify", "--quiet", ref], { cwd: run.cwd, signal, timeout: 15_000 });
+    const result = await pi.exec("git", ["rev-parse", "--verify", "--quiet", ref], { cwd, signal, timeout: 15_000 });
     if (result.code === 0) {
-      base = await git(pi, run.cwd, ["merge-base", "HEAD", result.stdout.trim()], signal);
+      base = await git(pi, cwd, ["merge-base", "HEAD", result.stdout.trim()], signal);
       break;
     }
     if (result.code !== 1) throw new Error(result.stderr.trim() || `Cannot resolve the review base ${ref}.`);
   }
   const pathspec = ["--", ".", ":(top,exclude).ai/"];
   const [tracked, untracked] = await Promise.all([
-    base ? git(pi, run.cwd, ["diff", "--no-ext-diff", "--name-only", base, ...pathspec], signal)
-      : git(pi, run.cwd, ["ls-files", "--cached", ...pathspec], signal),
-    git(pi, run.cwd, ["ls-files", "--others", "--exclude-standard", ...pathspec], signal),
+    base ? git(pi, cwd, ["diff", "--no-ext-diff", "--name-only", base, ...pathspec], signal)
+      : git(pi, cwd, ["ls-files", "--cached", ...pathspec], signal),
+    git(pi, cwd, ["ls-files", "--others", "--exclude-standard", ...pathspec], signal),
   ]);
-  if (tracked || untracked) throw new Error("The review scope still has changes. Complete the skill and provide its report.");
+  return Boolean(tracked || untracked);
+}
+
+export async function checkNoQualityChanges(pi: ExtensionAPI, run: Project, signal?: AbortSignal) {
+  if (await reviewScopeDirty(pi, run.cwd, signal)) {
+    throw new Error("The review scope still has changes. Complete the skill and provide its report.");
+  }
+}
+
+/**
+ * Quality-stage gate shared by /workflow and /finish: verify the stage report (or the NO_CHANGES
+ * result) for simplify/review, and the remote-confirmed push fingerprint for push.
+ */
+export async function checkQualityGate(
+  pi: ExtensionAPI, run: Project, stage: "simplify" | "review" | "push",
+  report: { report?: string; noChanges?: boolean },
+  options: { qualitySince?: number; pushedFingerprint?: string },
+  signal?: AbortSignal,
+): Promise<void> {
+  if (stage === "simplify" || stage === "review") {
+    if (report.report) await checkQualityReport(run, stage, report.report, options.qualitySince!, signal);
+    else if (report.noChanges) await checkNoQualityChanges(pi, run, signal);
+    else throw new Error("Provide the quality report or a NO_CHANGES result.");
+    return;
+  }
+  if (!options.pushedFingerprint) throw new Error("t-push has not confirmed a remote commit in this attempt.");
+  if (await worktreeFingerprint(pi, run, signal) !== options.pushedFingerprint) {
+    throw new Error("The working tree changed after the push completed.");
+  }
 }
 
 async function recoveryPath(pi: ExtensionAPI, run: Project, session: string, signal?: AbortSignal) {

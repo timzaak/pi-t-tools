@@ -6,7 +6,7 @@
 
 ## 你能做什么
 
-日常工作从两个入口进入。
+日常工作从三个入口进入。
 
 `/workflow` 端到端推进一个任务。各阶段（立项、按需预研、PRD、设计，以及设计门禁确认的交付阶段）在独立 Pi 上下文中执行，通过 `.ai/` 里的磁盘产物交接，长任务不会撑大单个会话，中断后进度也保留着：
 
@@ -23,6 +23,12 @@
 ```text
 /t-tool t-how
 /t-tool t-decision sample-feature
+```
+
+自己完成规划和编码后，`/finish` 只对当前工作树变更跑质量收尾链：依次在各自独立会话执行 `t-simplify`、`t-review --fix`（读取前序 `t-simplify` 报告）和 `t-push`（远端确认推送）。交互与工作流的质量阶段一致：人工裁决出现在原会话，运行中输入的文本注入正在运行的阶段，评审角色派发给只读子会话。收尾链按设计不保留状态：阻塞、中断或问题未作答都会终止整链并提示，下一次 `/finish` 从 `t-simplify` 重新开始。评审范围（`.ai/` 之外）没有变更时拒绝启动；`/workflow` 与 `/finish` 运行期间互相拒绝：
+
+```text
+/finish
 ```
 
 各阶段可以使用不同模型，按阶段和角色配置，见[按阶段选择模型](#按阶段选择模型)。Context7、Figma、Chrome DevTools 等 MCP 能力由 Codemode 在运行时发现。
@@ -63,7 +69,7 @@ git clone git@github.com:timzaak/web-dev-skills.git ~/code/web-dev-skills
 
 路径要保持稳定：它承担 `${CLAUDE_PLUGIN_ROOT}` 的角色，所有资源引用都从它解析。没有扩展机制的 agent 按 [use-in-other-agents.md](https://github.com/timzaak/web-dev-skills/blob/main/human/use-in-other-agents.md) 手工建 dispatcher 接入同一份 checkout；本 Pi 扩展原生注册 `/t-tool` 与 `/workflow` 并自行解析源码路径，不需要 dispatcher skill。
 
-从目标项目的根目录启动 Pi。扩展按 `CLAUDE_PLUGIN_ROOT`、`T_TOOLS_ROOT`、目标项目根目录的 `.agents/t-tools-source.json` 顺序查找源码。新机器可把 `T_TOOLS_ROOT` 设为本机 t-tools checkout 的绝对路径，也可以用 `t-init` 生成 `.agents/t-tools.json`（提交进 Git 的团队共享项目映射配置，声明 `supported_phases`、guides/protocols 映射以及 `custom.guides.overrides`、`custom.guides.append` 与 `custom.protocols.append`）和 `.agents/t-tools-source.json`（本机源码路径，已 gitignore）。目标项目存在 `.agents/t-tools.json` 时，`/t-tool` 与 `/workflow` 会按 `protocols/project-routing-contract.md` 校验配置（拒绝禁止的 `custom.protocols.overrides` 或缺失路径）并把解析后的映射和本地覆写注入 skill、阶段和只读子会话提示词；文件不存在时，`/t-tool` 对非阶段类 skill 回退到 `${CLAUDE_PLUGIN_ROOT}` 默认引用，而 `/workflow` 必须读取 `.agents/t-tools.json` 的 `supported_phases`，缺失时会停止并提示先运行 `t-init`。`.agents/t-tools-source.json` 的 `models` 段可为工作流各阶段指定模型，见[按阶段选择模型](#按阶段选择模型)。
+从目标项目的根目录启动 Pi。扩展按 `CLAUDE_PLUGIN_ROOT`、`T_TOOLS_ROOT`、目标项目根目录的 `.agents/t-tools-source.json` 顺序查找源码。新机器可把 `T_TOOLS_ROOT` 设为本机 t-tools checkout 的绝对路径，也可以用 `t-init` 生成 `.agents/t-tools.json`（提交进 Git 的团队共享项目映射配置，声明 `supported_phases`、guides/protocols 映射以及 `custom.guides.overrides`、`custom.guides.append` 与 `custom.protocols.append`）和 `.agents/t-tools-source.json`（本机源码路径，已 gitignore）。目标项目存在 `.agents/t-tools.json` 时，`/t-tool`、`/workflow` 与 `/finish` 会按 `protocols/project-routing-contract.md` 校验配置（拒绝禁止的 `custom.protocols.overrides` 或缺失路径）并把解析后的映射和本地覆写注入 skill、阶段和只读子会话提示词；文件不存在时，`/t-tool` 与 `/finish` 回退到 `${CLAUDE_PLUGIN_ROOT}` 默认引用，而 `/workflow` 必须读取 `.agents/t-tools.json` 的 `supported_phases`，缺失时会停止并提示先运行 `t-init`。`.agents/t-tools-source.json` 的 `models` 段可为工作流各阶段指定模型，见[按阶段选择模型](#按阶段选择模型)。
 
 ### MCP 接入
 
@@ -106,11 +112,11 @@ Figma 素材转换所需的 `ffmpeg`、`ffprobe`、`svgo` 和 `kyz` 由 t-tools 
 
 模型引用使用 Pi 的 `provider/id` 格式，必须带 provider 前缀，可追加 `:thinking` 指定思考等级（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`）。可用模型以 Pi 中已登录或已配置凭据的为准，用 `/model` 查看列表。未写 `:thinking` 时沿用当前会话的思考等级。
 
-- `stages` 的键：`decision`、`research`、`prd`、`design`、`simplify`、`review`、`push`，以及目标项目 `.agents/t-tools.json` 的 `supported_phases` 声明的交付阶段 id（如 `backend`、`frontend`、`implementation`、`pi`、`web-demo`）。
-- `roles` 的键：`design`（模块设计起草）、`accept`（独立验收）、`simplify-reviewer`、`review-finder`、`review-verifier`，对应各阶段派发的只读子会话。
+- `stages` 的键：`decision`、`research`、`prd`、`design`、`simplify`、`review`、`push`，以及目标项目 `.agents/t-tools.json` 的 `supported_phases` 声明的交付阶段 id（如 `backend`、`frontend`、`implementation`、`pi`、`web-demo`）。其中 `simplify`、`review`、`push` 三个键同样配置 `/finish` 收尾链。
+- `roles` 的键：`design`（模块设计起草）、`accept`（独立验收）、`simplify-reviewer`、`review-finder`、`review-verifier`，对应各阶段派发的只读子会话。三个评审角色对 `/workflow` 和 `/finish` 同样适用。
 - 解析顺序：`roles` 中该角色的配置，其次所在阶段在 `stages` 中的配置，再次 `default`，都没有时继承当前 Pi 会话的模型。
 
-`/workflow` 启动或恢复时会校验键名和每个模型是否可用，不合法时报告具体错误且不启动任何阶段；状态栏会显示当前阶段实际使用的模型。即使 `root` 来自环境变量，`models` 仍从该文件读取。该文件按机器生效且已被 Git 忽略，由 `t-init` 写入；`t-init` 重跑只更新 `root` 与 `revision`，保留 `models` 段。
+`/workflow` 与 `/finish` 启动时会校验键名和每个模型是否可用，不合法时报告具体错误且不启动任何阶段；状态栏会显示当前阶段实际使用的模型。即使 `root` 来自环境变量，`models` 仍从该文件读取。该文件按机器生效且已被 Git 忽略，由 `t-init` 写入；`t-init` 重跑只更新 `root` 与 `revision`，保留 `models` 段。
 
 ## 工作流细节
 

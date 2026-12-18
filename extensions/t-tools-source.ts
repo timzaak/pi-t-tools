@@ -44,15 +44,23 @@ export async function resolveSource(
   if (typeof root !== "string" || !isAbsolute(root)) {
     throw new Error("The t-tools source path must be an absolute path.");
   }
-  const manifestPath = join(root, ".claude-plugin", "plugin.json");
-  const manifest = parseJson(await readFile(manifestPath, "utf8"), `The plugin manifest at ${manifestPath}`);
-  if (manifest?.name !== "t-tools") throw new Error(`Invalid t-tools source at ${root}.`);
+  // The skills tree is the source marker shared by both t-tools source layouts.
+  if (!(await isDirectory(join(root, "skills")))) throw new Error(`Invalid t-tools source at ${root}.`);
   return { root, models: config.models };
 }
 
 export async function isFile(path: string): Promise<boolean> {
   try {
     return (await stat(path)).isFile();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+export async function isDirectory(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isDirectory();
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw error;

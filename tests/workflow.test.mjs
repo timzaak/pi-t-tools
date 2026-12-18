@@ -1,9 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -12,76 +9,13 @@ import { checkDeliveryPhase, inferAdoption, loadPhaseCatalog, validateActivePhas
 import { readModelConfig, resolveReference, selectModel, validateModelConfig } from "../extensions/workflow-models.ts";
 import { summarizeToolCall } from "../extensions/workflow-progress.ts";
 import { addStageUsage, formatTokens, formatUsageSummary, messageUsage, toStageUsage } from "../extensions/workflow-usage.ts";
-import { openPiClient, packageRoot } from "./pi-rpc.mjs";
+import { codeWrite, defaultProjectConfig, fixture, git, isUI, notice, qualityRoleOf, qualitySubmit, recordUsed, stageTurn, textOf, toolCall } from "./fixture.mjs";
 
 const checkpoint = 'return await tools.workflow_checkpoint({outcome:"completed"});';
 
-const defaultProjectConfig = JSON.stringify({
-  $schema_version: 1,
-  domains: ["core"],
-  supported_phases: ["implementation", "pi", "web-demo"],
-  guides: {},
-  protocols: {},
-});
-
-function codeWrite(path, content) {
-  return `await tools.write(${JSON.stringify({ path, content })});`;
-}
-
-function textOf(message) {
-  if (typeof message.content === "string") return message.content;
-  return message.content?.map((part) => part.text ?? "").join("\n") ?? "";
-}
-
-function toolCall(request, name, input) {
-  const id = `fixture-${request.messages.length}`;
-  return { tool_calls: [{ index: 0, id, type: "function", function: { name, arguments: JSON.stringify(input) } }] };
-}
-
-function sendModelResponse(res, delta, model = "workflow-test") {
-  const metadata = { id: "fixture", object: "chat.completion.chunk", model };
-  res.writeHead(200, { "Content-Type": "text/event-stream" });
-  const chunks = [[{ role: "assistant", ...delta }, null], [{}, delta.tool_calls ? "tool_calls" : "stop"]];
-  for (const [change, finish] of chunks) {
-    // The closing chunk carries usage so per-stage token accounting has deterministic data to sum.
-    const usage = finish ? { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 } : undefined;
-    res.write(`data: ${JSON.stringify({
-      ...metadata, choices: [{ index: 0, delta: change, finish_reason: finish }], ...(usage ? { usage } : {}),
-    })}\n\n`);
-  }
-  res.end("data: [DONE]\n\n");
-}
-
-function openPi(project, agent, sessionId) {
-  return openPiClient({
-    cwd: project,
-    env: { PI_CODING_AGENT_DIR: agent },
-    args: ["--session-id", sessionId, "--provider", "fixture", "--model", "workflow-test"],
-  });
-}
-
-function git(cwd, ...args) {
-  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-}
-
-function recordUsed(used, key, value) {
-  if (key in used) assert.equal(used[key], value, `${key} switched models mid-run`);
-  else used[key] = value;
-}
-
-function stageTurn(request, id) {
-  const messages = request.messages;
-  const start = messages.map(textOf).findLastIndex((text) =>
-    text.includes(`Workflow ${id}, stage `) || text.includes("# Agent Role:"));
-  return {
-    prompt: textOf(messages[start]),
-    results: messages.slice(start + 1).filter((item) => item.role === "tool").map(textOf),
-  };
-}
-
 // Settled gate turns only echo the gate outcome; active turns return the parsed stage prompt.
 function activeStage(request, id) {
-  const { prompt, results } = stageTurn(request, id);
+  const { prompt, results } = stageTurn(request, `Workflow ${id}, stage `);
   const last = results.at(-1) ?? "";
   if (last.includes("Gate passed") || last.includes("Script failed") || last.includes("Workflow paused")) return undefined;
   const stage = /stage ([a-z-]+)\./.exec(prompt)?.[1];
@@ -92,151 +26,6 @@ function activeStage(request, id) {
 function recordedGoal(prompt) {
   return JSON.parse(/User goal: (".*?")\./.exec(prompt)[1]);
 }
-
-function qualitySubmit(request, role, prompt) {
-  const angle = prompt.split("Handoff:\n").at(-1);
-  const answer = role === "simplify-reviewer" ? { angle, findings: [] }
-    : role === "review-finder" ? { angle, candidates: [] } : { results: [], unverified: [] };
-  return toolCall(request, "workflow_submit", answer);
-}
-
-async function fixture(t, model, extraFiles = {}, options = {}) {
-  const temp = await mkdtemp(join(tmpdir(), "pi-workflow-"));
-  const project = join(temp, "project");
-  const source = join(temp, "t-tools source");
-  const agent = join(temp, "agent");
-  const remote = join(temp, "remote.git");
-  const children = [];
-  const modelFailures = [];
-  const server = createServer(async (req, res) => {
-    try {
-      let body = "";
-      for await (const chunk of req) body += chunk;
-      const request = JSON.parse(body);
-      sendModelResponse(res, model(request), request.model);
-    } catch (error) {
-      modelFailures.push(error);
-      res.writeHead(400).end(String(error));
-    }
-  });
-  server.listen(0, "127.0.0.1");
-  t.after(async () => {
-    for (const child of children) await child.close();
-    server.closeAllConnections();
-    await new Promise((resolve) => server.close(resolve));
-    await rm(temp, { recursive: true, force: true });
-    assert.deepEqual(modelFailures, []);
-  });
-  await once(server, "listening");
-  const files = {
-    "project/.pi/settings.json": JSON.stringify({ packages: [packageRoot], defaultTools: ["+codemode"], codemode: { mode: "only" } }),
-    "project/.pi/mcp.json": JSON.stringify({ mcpServers: {
-      fixture: { command: process.execPath, args: [join(temp, "fixture-mcp.mjs")], exposure: "codemode" },
-    } }),
-    "fixture-mcp.mjs": [
-      'import { createInterface } from "node:readline";',
-      'for await (const line of createInterface({ input: process.stdin })) {',
-      '  const request = JSON.parse(line);',
-      '  if (request.id === undefined) continue;',
-      '  const result = request.method === "initialize"',
-      '    ? { protocolVersion: request.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } }',
-      '    : request.method === "tools/list"',
-      '      ? { tools: [{ name: "proof", inputSchema: { type: "object", properties: {} } }] }',
-      '      : { content: [{ type: "text", text: "isolated MCP proof" }] };',
-      '  console.log(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }));',
-      '}',
-    ].join("\n"),
-    "project/.agents/t-tools-source.json": JSON.stringify({ root: source, ...options.source }),
-    "project/.agents/t-tools.json": defaultProjectConfig,
-    "project/.gitignore": ".ai/\n.pi/\n.agents/\n",
-    "project/app.txt": "initial\n",
-    "t-tools source/.claude-plugin/plugin.json": '{"name":"t-tools"}',
-    "t-tools source/README.md": "# t-tools smoke fixture",
-    "t-tools source/agents/project-accept.md": "# Review implementation evidence",
-    "t-tools source/agents/web-demo-accept.md": "# Review demo evidence",
-    "t-tools source/agents/project-design.md": "# Design only the selected module",
-    "t-tools source/agents/pi-design.md": "# Design pi module",
-    "t-tools source/agents/simplify-reviewer.md": "# Review the specified cleanup angle",
-    "t-tools source/agents/review-finder.md": "# Find correctness candidates",
-    "t-tools source/agents/review-verifier.md": "# Verify the candidate batch",
-    "t-tools source/scripts/push.py": [
-      "import argparse, hashlib, json, subprocess",
-      "from pathlib import Path",
-      "REPO_ROOT = Path.cwd()",
-      "def git(*args):",
-      "    return subprocess.check_output(['git', *args], text=True).strip()",
-      "def worktree_fingerprint():",
-      "    h = hashlib.sha256()",
-      "    for name in sorted(p.relative_to(REPO_ROOT).as_posix() for p in REPO_ROOT.rglob('*') if p.is_file() and not any(part in {'.git', '.ai', '.pi', '.agents'} for part in p.relative_to(REPO_ROOT).parts)):",
-      "        h.update(name.encode()); h.update(b'\\0'); h.update((REPO_ROOT / name).read_bytes()); h.update(b'\\0')",
-      "    return 'sha256:' + h.hexdigest()",
-      "if __name__ == '__main__':",
-      "    parser = argparse.ArgumentParser()",
-      "    parser.add_argument('--ci-session', required=True)",
-      "    parser.add_argument('--message', required=True)",
-      "    args = parser.parse_args()",
-      "    record_path = Path(git('rev-parse', '--git-path', f't-tools-push-ci/{args.ci_session}-push.json'))",
-      "    record_path.parent.mkdir(parents=True, exist_ok=True)",
-      "    if record_path.is_file():",
-      "        record = json.loads(record_path.read_text())",
-      "    else:",
-      "        git('add', '-A')",
-      "        base = git('rev-parse', 'HEAD')",
-      "        if git('status', '--porcelain'):",
-      "            git('commit', '-m', args.message)",
-      "        record = dict(status='pending', base_head=base, commit=git('rev-parse', 'HEAD'), fingerprint=worktree_fingerprint())",
-      "        record_path.write_text(json.dumps(record))",
-      "        if 'interrupt-once' in args.message:",
-      "            raise SystemExit('fixture push interrupted after commit')",
-      "    git('push', 'origin', f'{record[\"commit\"]}:refs/heads/main')",
-      "    assert git('ls-remote', 'origin', 'refs/heads/main').split()[0] == record['commit']",
-      "    record['status'] = 'completed'",
-      "    record_path.write_text(json.dumps(record))",
-    ].join("\n"),
-    "t-tools source/scripts/check-decision-closure.py": "import pathlib, sys\nassert pathlib.Path(sys.argv[1]).is_file()\n",
-    "t-tools source/scripts/check-design.py": [
-      "import json, pathlib, sys",
-      'assert "--require-complete" in sys.argv',
-      'document = pathlib.Path(sys.argv[1])',
-      'assert document.read_text(encoding="utf-8").strip() == "Design complete", "fixture design incomplete"',
-      'print(json.dumps({"status":"passed","design_documents":[document.as_posix()]}))',
-    ].join("\n"),
-    "agent/models.json": JSON.stringify({
-      providers: { fixture: {
-        baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions",
-        apiKey: "fixture", models: (options.modelIds ?? ["workflow-test"]).map((id) => ({ id })),
-      } },
-    }),
-    ...extraFiles,
-  };
-  for (const skill of ["t-decision", "t-tech-research", "t-prd", "t-design", "t-super-run", "t-simplify", "t-review", "t-push"]) {
-    files[`t-tools source/skills/${skill}/SKILL.md`] = `# Fixture for ${skill}`;
-  }
-  for (const [path, content] of Object.entries(files)) {
-    const file = join(temp, path);
-    await mkdir(dirname(file), { recursive: true });
-    await writeFile(file, content);
-  }
-  git(temp, "init", "--bare", remote);
-  git(project, "init", "-b", "main");
-  git(project, "config", "user.email", "workflow@example.test");
-  git(project, "config", "user.name", "Workflow Test");
-  git(project, "add", ".");
-  git(project, "commit", "-m", "fixture baseline");
-  git(project, "remote", "add", "origin", remote);
-  git(project, "push", "-u", "origin", "main");
-  return {
-    project,
-    open(sessionId = "workflow-test") {
-      const child = openPi(project, agent, sessionId);
-      children.push(child);
-      return child;
-    },
-  };
-}
-
-const isUI = (method) => (event) => event.type === "extension_ui_request" && event.method === method;
-const notice = (text) => (event) => isUI("notify")(event) && event.message.includes(text);
 
 test("real Pi isolates stages, resumes questions and interrupted push, and runs simplify+push for Demo", { timeout: 90_000 }, async (t) => {
   const stages = [];
@@ -256,10 +45,10 @@ test("real Pi isolates stages, resumes questions and interrupted push, and runs 
   let modelRequests = 0;
   const project = await fixture(t, (request) => {
     modelRequests += 1;
-    const { prompt, results } = stageTurn(request, id);
+    const { prompt, results } = stageTurn(request, `Workflow ${id}, stage `);
     const messages = request.messages;
     assert.equal(messages.filter((item) => item.role === "user").length, 1, "only the active session's prompt reaches the model");
-    const qualityRole = /^# Agent Role: (simplify-reviewer|review-finder|review-verifier)/.exec(prompt)?.[1];
+    const qualityRole = qualityRoleOf(prompt);
     if (qualityRole) {
       qualityRoles.push(qualityRole);
       recordUsed(roleModels, qualityRole, request.model);
@@ -498,7 +287,7 @@ test("real Pi steers typed guidance into the running stage and clears it once th
   const prdSeen = new Promise((resolve) => { prdResolve = resolve; });
   let steeredSeen = false;
   const project = await fixture(t, (request) => {
-    const { prompt, results } = stageTurn(request, id);
+    const { prompt, results } = stageTurn(request, `Workflow ${id}, stage `);
     const stage = /stage ([a-z-]+)\./.exec(prompt)?.[1];
     assert.ok(stage, prompt);
     const last = results.at(-1) ?? "";
@@ -650,9 +439,9 @@ test("real Pi supports dynamic multi-implementation phases and flutter-demo (sim
   const activePhases = ["backend", "flutter", "flutter-demo"];
   const project = await fixture(t, (request) => {
     assert.equal(request.model, "workflow-test", "stages inherit the session model without a models config");
-    const { prompt, results } = stageTurn(request, id);
+    const { prompt, results } = stageTurn(request, `Workflow ${id}, stage `);
 
-    const qualityRole = /^# Agent Role: (simplify-reviewer|review-finder|review-verifier)/.exec(prompt)?.[1];
+    const qualityRole = qualityRoleOf(prompt);
     if (qualityRole) return qualitySubmit(request, qualityRole, prompt);
     const designRole = /^# Agent Role: ([a-z-]+-design)/.exec(prompt)?.[1];
     if (designRole) {
@@ -877,8 +666,8 @@ test("real Pi runs a pi-only delivery with project config overrides and rejects 
   let workerSawOverride = false;
   const id = "pi-ext";
   const project = await fixture(t, (request) => {
-    const { prompt, results } = stageTurn(request, id);
-    const qualityRole = /^# Agent Role: (simplify-reviewer|review-finder|review-verifier)/.exec(prompt)?.[1];
+    const { prompt, results } = stageTurn(request, `Workflow ${id}, stage `);
+    const qualityRole = qualityRoleOf(prompt);
     if (qualityRole) return qualitySubmit(request, qualityRole, prompt);
     const designRole = /^# Agent Role: ([a-z-]+-design)/.exec(prompt)?.[1];
     if (designRole) {
@@ -1195,7 +984,7 @@ test("inferAdoption reads multi-line titles and requires an unambiguous PRD draf
 test("real Pi lists pre-run execution plan without Operation aborted and streams live stage and subagent progress", { timeout: 90_000 }, async (t) => {
   const id = "progress-smoke";
   const project = await fixture(t, (request) => {
-    const { prompt, results } = stageTurn(request, id);
+    const { prompt, results } = stageTurn(request, `Workflow ${id}, stage `);
     if (prompt.includes("# Agent Role: project-design")) {
       return toolCall(request, "workflow_submit", {
         document: "# API Module\n",
@@ -1276,9 +1065,9 @@ test("real Pi passes simplify report to review and pushes directly after quality
   let reviewSawSimplifyReport = false;
   let implementationReport;
   const project = await fixture(t, (request) => {
-    const { prompt, results } = stageTurn(request, id);
+    const { prompt, results } = stageTurn(request, `Workflow ${id}, stage `);
     const last = results.at(-1) ?? "";
-    const qualityRole = /^# Agent Role: (simplify-reviewer|review-finder|review-verifier)/.exec(prompt)?.[1];
+    const qualityRole = qualityRoleOf(prompt);
     if (qualityRole) return qualitySubmit(request, qualityRole, prompt);
     if (prompt.includes("# Agent Role: project-accept")) {
       return toolCall(request, "workflow_submit", {

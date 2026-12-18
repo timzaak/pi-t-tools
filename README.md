@@ -6,7 +6,7 @@ This Pi extension connects [t-tools](https://github.com/timzaak/web-dev-skills) 
 
 ## What you can do
 
-Daily work has two entry points.
+Daily work has three entry points.
 
 `/workflow` runs a task end to end. Each stage (decision, on-demand research, PRD, design, then the delivery stages confirmed by the design gate) runs in its own Pi context and hands off through on-disk artifacts under `.ai/`, so a long task does not grow a single session, and progress survives restarts:
 
@@ -23,6 +23,12 @@ Implementation and testing happen inside their stages. Acceptance is done by a s
 ```text
 /t-tool t-how
 /t-tool t-decision sample-feature
+```
+
+When you plan and write the code yourself, `/finish` runs just the quality close-out chain on the current worktree changes — `t-simplify`, then `t-review --fix` (reading the preceding simplify report), then `t-push` with remote confirmation. Each stage runs in its own isolated session with the same interaction model as the workflow's quality stages: questions appear in the original session, typed text is steered into the running stage, and review roles are dispatched to read-only subsessions. The chain is stateless by design: a blocked, interrupted, or unanswered run stops with a notice, and the next `/finish` restarts from `t-simplify`. It refuses to start when the review scope (everything but `.ai/`) is clean, and `/workflow` and `/finish` reject each other while one is running:
+
+```text
+/finish
 ```
 
 Stages can run on different models, assigned per stage and per role; see [Per-stage models](#per-stage-models). MCP capabilities such as Context7, Figma, and Chrome DevTools are discovered at runtime through Codemode.
@@ -63,7 +69,7 @@ git clone git@github.com:timzaak/web-dev-skills.git ~/code/web-dev-skills
 
 Keep that path stable: it takes the role of `${CLAUDE_PLUGIN_ROOT}` for all resource references. Agents without an extension mechanism route into the same checkout through the dispatcher described in [use-in-other-agents.md](https://github.com/timzaak/web-dev-skills/blob/main/human/use-in-other-agents.md); this Pi extension registers `/t-tool` and `/workflow` natively and resolves the checkout itself, so no dispatcher skill is needed.
 
-Start Pi from the target project's root. The extension looks for the source in this order: `CLAUDE_PLUGIN_ROOT`, `T_TOOLS_ROOT`, then `.agents/t-tools-source.json` in the target project root. On a new machine, set `T_TOOLS_ROOT` to the absolute path of your t-tools checkout, or run `t-init` to write `.agents/t-tools.json` (team-shared project config committed to Git, declaring `supported_phases`, guide/protocol mappings, and `custom.guides.overrides`, `custom.guides.append`, `custom.protocols.append`) and `.agents/t-tools-source.json` (machine-local source root, gitignored). When `.agents/t-tools.json` is present, `/t-tool` and `/workflow` validate it against `protocols/project-routing-contract.md` (rejecting forbidden `custom.protocols.overrides` or missing targets) and inject its resolved mapping and local overrides into skill, stage, and read-only worker prompts. Without `.agents/t-tools.json`, `/t-tool` falls back to `${CLAUDE_PLUGIN_ROOT}` defaults for non-phase skills, while `/workflow` requires `supported_phases` in `.agents/t-tools.json` and stops with a prompt to run `t-init` when missing. The `.agents/t-tools-source.json` file's `models` section assigns models to workflow stages; see [Per-stage models](#per-stage-models).
+Start Pi from the target project's root. The extension looks for the source in this order: `CLAUDE_PLUGIN_ROOT`, `T_TOOLS_ROOT`, then `.agents/t-tools-source.json` in the target project root. On a new machine, set `T_TOOLS_ROOT` to the absolute path of your t-tools checkout, or run `t-init` to write `.agents/t-tools.json` (team-shared project config committed to Git, declaring `supported_phases`, guide/protocol mappings, and `custom.guides.overrides`, `custom.guides.append`, `custom.protocols.append`) and `.agents/t-tools-source.json` (machine-local source root, gitignored). When `.agents/t-tools.json` is present, `/t-tool`, `/workflow`, and `/finish` validate it against `protocols/project-routing-contract.md` (rejecting forbidden `custom.protocols.overrides` or missing targets) and inject its resolved mapping and local overrides into skill, stage, and read-only worker prompts. Without `.agents/t-tools.json`, `/t-tool` and `/finish` fall back to `${CLAUDE_PLUGIN_ROOT}` defaults, while `/workflow` requires `supported_phases` in `.agents/t-tools.json` and stops with a prompt to run `t-init` when missing. The `.agents/t-tools-source.json` file's `models` section assigns models to workflow stages; see [Per-stage models](#per-stage-models).
 
 ### MCP setup
 
@@ -106,11 +112,11 @@ Stages can run on different models. Put a `models` section next to `root` in the
 
 Model references use Pi's `provider/id` format with a mandatory provider prefix; append `:thinking` to pick a thinking level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Available models are the ones with credentials in Pi; list them with `/model`. Without `:thinking`, the session's current thinking level applies.
 
-- `stages` keys: `decision`, `research`, `prd`, `design`, `simplify`, `review`, `push`, plus the delivery stage ids declared in the target project's `.agents/t-tools.json` `supported_phases` (such as `backend`, `frontend`, `implementation`, `pi`, `web-demo`).
-- `roles` keys: `design` (module design drafting), `accept` (independent acceptance), `simplify-reviewer`, `review-finder`, `review-verifier`, one per read-only subsession a stage dispatches.
+- `stages` keys: `decision`, `research`, `prd`, `design`, `simplify`, `review`, `push`, plus the delivery stage ids declared in the target project's `.agents/t-tools.json` `supported_phases` (such as `backend`, `frontend`, `implementation`, `pi`, `web-demo`). The `simplify`, `review`, and `push` keys also configure the `/finish` chain.
+- `roles` keys: `design` (module design drafting), `accept` (independent acceptance), `simplify-reviewer`, `review-finder`, `review-verifier`, one per read-only subsession a stage dispatches. The three review roles apply to `/workflow` and `/finish` alike.
 - Resolution order: the role's entry in `roles`, then the stage's entry in `stages`, then `default`; if none matches, the current Pi session's model is inherited.
 
-`/workflow` validates key names and model availability when it starts or resumes a task: invalid input is reported with the specific error, and no stage starts. The status bar shows the model the current stage uses. Even when `root` comes from an environment variable, `models` is still read from this file. The file is per-machine and gitignored, and `t-init` writes it; rerunning `t-init` only updates `root` and `revision` and leaves `models` untouched.
+`/workflow` and `/finish` validate key names and model availability when they start: invalid input is reported with the specific error, and no stage starts. The status bar shows the model the current stage uses. Even when `root` comes from an environment variable, `models` is still read from this file. The file is per-machine and gitignored, and `t-init` writes it; rerunning `t-init` only updates `root` and `revision` and leaves `models` untouched.
 
 ## Workflow details
 

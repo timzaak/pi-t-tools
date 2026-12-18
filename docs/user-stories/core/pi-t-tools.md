@@ -206,3 +206,45 @@ Given 我推送过补充指引后暂停了工作流
 When 我恢复任务
 Then 新的阶段会话仍带上未消化的指引；阶段通过后，该指引不再带入后续阶段
 ```
+
+## US-PI-007
+
+**对当前变更一次性跑质量收尾链**
+
+**优先级**：P0
+
+**作为** Pi 项目开发者  
+**我希望**自己完成规划与编码后，用一条无状态命令对当前变更依次运行 t-simplify、t-review --fix 与 t-push  
+**从而**不走完整工作流也能拿到与质量阶段同构的收尾保障
+
+### 全链收尾
+
+```gherkin
+Given 当前工作树在评审范围内（.ai/ 除外）有未提交变更，且 /workflow 未在运行
+When 我运行 /finish
+Then t-simplify、t-review --fix（读取前序 t-simplify 报告）与 t-push 依次在各自独立会话执行，远端确认推送后完成通知给出 commit 与分阶段用量
+```
+
+### 干净树拒绝
+
+```gherkin
+Given 评审范围内没有变更
+When 我运行 /finish
+Then Pi 提示没有可收尾的变更，不启动任何阶段会话
+```
+
+### 中断后整链重跑
+
+```gherkin
+Given /finish 在某个阶段被阻塞、中断或问题未作答
+When 我再次运行 /finish
+Then 整条链从 t-simplify 重新开始，不保留任何恢复状态
+```
+
+### 与 /workflow 互斥
+
+```gherkin
+Given /finish 正在运行
+When 我运行 /workflow
+Then Pi 提示等待当前回合或工作流结束，不启动工作流；/workflow 运行期间 /finish 同样被拒绝
+```

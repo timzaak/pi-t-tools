@@ -1,6 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
+import { registerFinish } from "./finish.ts";
 import { loadProjectConfig } from "./project-config.ts";
 import { hasSkill, resolveSource, skillPrompt } from "./t-tools-source.ts";
 import { message, registerWorkflow } from "./workflow.ts";
@@ -16,6 +17,7 @@ async function listSkills(root: string): Promise<string> {
 
 export default function tTool(pi: ExtensionAPI) {
   registerWorkflow(pi);
+  registerFinish(pi);
   pi.registerCommand("t-tool", {
     description: "Run a t-tools skill or list available skills",
     async handler(args, ctx) {

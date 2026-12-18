@@ -8,7 +8,7 @@
 | 启动 Pi | `npm exec -- pi --approve` | 仓库根目录 | 已安装依赖，t-tools 源已配置 | Pi 终端 | 会话由 Pi 管理 |
 | 类型检查 | `npm run type-check` | 仓库根目录 | 已安装依赖 | 标准输出 | 无生成文件 |
 | Pi 隔离加载诊断 | `npm run smoke:pi` | 仓库根目录 | 已安装依赖 | 标准输出 JSON | 退出时清理临时 cwd/agentDir；仅验证资源发现与加载，`modelCalls`/`sessionLifecycle` 为 `not_verified` |
-| Pi RPC 与工作流测试 | `npm test` | 仓库根目录 | 已安装依赖，Git、`uv` 和本机 Python | 标准输出 | 测试退出时清理独立配置、工作目录和临时 Git 远端 |
+| Pi RPC、工作流与 /finish 收尾链测试 | `npm test` | 仓库根目录 | 已安装依赖，Git、`uv` 和本机 Python | 标准输出 | 测试退出时清理独立配置、工作目录和临时 Git 远端 |
 | 本地 CI | `uv run scripts/ci.py` | 仓库根目录 | 已安装依赖，`uv` | 标准输出与进程退出码 | 与类型检查、测试一致 |
 | 校验项目映射配置 | `uv run <t-tools-root>/scripts/resolve-project-config.py --project . --check` | 仓库根目录 | 已配置 t-tools 源与 `.agents/t-tools.json`，`uv` | 标准输出 JSON | 只读无写入 |
 | 检查包内容 | `npm pack --dry-run --ignore-scripts` | 仓库根目录 | Node.js、npm | 标准输出 | 无 tarball |

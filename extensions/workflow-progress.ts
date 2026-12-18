@@ -5,8 +5,8 @@ import { addStageUsage as mergeStageUsage, formatTokens, messageUsage, type Stag
 export const workflowStatusKey = "t-tools-workflow";
 
 /** One identity-line format for the status line and the widget header; callers append their own suffixes. */
-export function formatWorkflowHeader(id: string, stage: string, status: string, model?: string): string {
-  return `Workflow ${id} · ${stage} · ${status}${model ? ` · ${model}` : ""}`;
+export function formatWorkflowHeader(title: string, stage: string, status: string, model?: string): string {
+  return `${title} · ${stage} · ${status}${model ? ` · ${model}` : ""}`;
 }
 
 export type SubagentHandle = {
@@ -122,7 +122,7 @@ function summarizeToolCallParts(toolName: string, args: unknown): string {
 
 export class WorkflowProgress {
   private readonly ctx: ExtensionContext;
-  private readonly workflowId: string;
+  private readonly title: string;
   private stage = "";
   private model?: string;
   private status: "starting" | "running" | "waiting" = "starting";
@@ -139,9 +139,9 @@ export class WorkflowProgress {
   private dirty = false;
   private disposed = false;
 
-  constructor(ctx: ExtensionContext, workflowId: string) {
+  constructor(ctx: ExtensionContext, title: string) {
     this.ctx = ctx;
-    this.workflowId = workflowId;
+    this.title = title;
   }
 
   startAnchor(stage: string) {
@@ -375,7 +375,7 @@ export class WorkflowProgress {
     const elapsed = formatDuration(now - this.stageStartedAt);
     const turnPart = this.turn > 0 ? ` · turn ${this.turn}` : "";
     const usagePart = this.stageUsage ? ` · ${formatTokens(this.stageUsage.total)} · $${this.stageUsage.cost.toFixed(2)}` : "";
-    const header = `${formatWorkflowHeader(this.workflowId, this.stage, this.status, this.model)} (${elapsed}${turnPart}${usagePart})`;
+    const header = `${formatWorkflowHeader(this.title, this.stage, this.status, this.model)} (${elapsed}${turnPart}${usagePart})`;
     const lines: string[] = [header, `  Stage: ${this.activity}`];
 
     if (this.recent.length) {

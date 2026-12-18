@@ -1,7 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { parseJson } from "./t-tools-source.ts";
 
 export type Project = { cwd: string; source: string };
 // Real t-tools scripts/push.py emits "sha256:<64 hex>"; accept bare 64-hex for older checkouts.
@@ -107,10 +106,11 @@ export async function checkQualityGate(
   }
 }
 
-async function recoveryPath(pi: ExtensionAPI, run: Project, session: string, signal?: AbortSignal) {
-  return resolve(run.cwd, await git(pi, run.cwd, ["rev-parse", "--git-path", `t-tools-push-ci/${session}-push.json`], signal));
-}
-
+/**
+ * Run t-push for the validated worktree snapshot. t-push keeps no record file (its recovery
+ * derives from git state), so a zero exit already means CI passed and the remote confirmed the
+ * push; the local effects are re-verified from git state here.
+ */
 export async function pushVerifiedChanges(
   pi: ExtensionAPI, run: Project, session: string, message: string, fingerprint: string, signal?: AbortSignal,
 ) {
@@ -118,16 +118,16 @@ export async function pushVerifiedChanges(
   if (await git(pi, run.cwd, ["status", "--porcelain", "--untracked-files=all", "--", ".ai"], signal)) {
     throw new Error("t-push would include local .ai artifacts. Keep new artifacts ignored and resolve tracked .ai changes before resuming.");
   }
-  const recordPath = await recoveryPath(pi, run, session, signal);
   const result = await pi.exec("uv", ["run", join(run.source, "scripts", "push.py"), "--ci-session", session, "--message", message], {
     cwd: run.cwd, signal, timeout: 1_800_000, maxBuffer: 512_000,
   });
   if (result.code !== 0) throw new Error(`t-push failed. ${(result.stderr || result.stdout).trim().slice(-6000)}`);
-  const record = parseJson(await readFile(recordPath, { encoding: "utf8", signal }), "The t-push recovery record");
   const currentHead = await git(pi, run.cwd, ["rev-parse", "HEAD"], signal);
-  if (record?.status !== "completed" || record.commit !== currentHead ||
-      (record.base_head !== head && record.commit !== head) || record.fingerprint !== fingerprint) {
-    throw new Error("t-push did not confirm the validated snapshot on the configured remote.");
+  if (currentHead !== head && await git(pi, run.cwd, ["rev-parse", "HEAD^"], signal) !== head) {
+    throw new Error("t-push committed on an unexpected base; revalidate the snapshot before pushing.");
+  }
+  if (await worktreeFingerprint(pi, run, signal) !== fingerprint) {
+    throw new Error("t-push did not commit the validated snapshot on the configured remote.");
   }
   return currentHead;
 }

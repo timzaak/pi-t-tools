@@ -4,6 +4,10 @@ import { addStageUsage as mergeStageUsage, formatTokens, messageUsage, type Stag
 /** Shared by the status line (setStatus) and this widget (setWidget) so both slots name the same workflow. */
 export const workflowStatusKey = "t-tools-workflow";
 
+/** The host TUI does not width-truncate widget lines, so every rendered line must cap itself. */
+const maxWidgetLine = 100;
+const maxSubagentRows = 3;
+
 /** One identity-line format for the status line and the widget header; callers append their own suffixes. */
 export function formatWorkflowHeader(title: string, stage: string, status: string, model?: string): string {
   return `${title} · ${stage} · ${status}${model ? ` · ${model}` : ""}`;
@@ -41,11 +45,11 @@ function truncate(text: string, max: number): string {
   return capText(compactWhitespace(text), max);
 }
 
-function formatDuration(ms: number): string {
+function formatClock(ms: number): string {
   const totalSeconds = Math.max(0, Math.floor(ms / 1000));
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
-  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+  return minutes === 0 ? `${seconds}s` : `${minutes}m${String(seconds).padStart(2, "0")}`;
 }
 
 function formatShortDuration(ms?: number): string {
@@ -268,8 +272,8 @@ export class WorkflowProgress {
   };
 
   startSubagent(info: { label: string; model?: string }): SubagentHandle {
-    // Keep only currently running subagents plus the most recent batch so the widget stays compact.
-    if (this.subagents.length >= 8 && this.subagents.every((item) => item.status !== "running")) {
+    // Each wave starts from an empty list once nothing is running, so counts and rows describe the current batch only.
+    if (this.subagents.length && this.subagents.every((item) => item.status !== "running")) {
       this.subagents = [];
     }
     const state: SubagentState = {
@@ -314,12 +318,15 @@ export class WorkflowProgress {
         state.status = "done";
         state.endedAt = Date.now();
         state.activity = "Done";
+        // Completed workers land in the chat stream so the widget does not have to keep their rows.
+        if (this.ctx.hasUI) this.ctx.ui.notify(`✓ ${state.label} · ${formatClock(state.endedAt - state.startedAt)}`, "info");
         this.renderNow();
       },
       fail: (error) => {
         state.status = "failed";
         state.endedAt = Date.now();
         state.activity = truncate(error, 52);
+        if (this.ctx.hasUI) this.ctx.ui.notify(`✗ ${state.label} · ${truncate(error, 80)}`, "error");
         this.renderNow();
       },
     };
@@ -372,31 +379,38 @@ export class WorkflowProgress {
     if (this.disposed || !this.ctx.hasUI) return;
     this.dirty = false;
     const now = Date.now();
-    const elapsed = formatDuration(now - this.stageStartedAt);
+    const elapsed = formatClock(now - this.stageStartedAt);
     const turnPart = this.turn > 0 ? ` · turn ${this.turn}` : "";
     const usagePart = this.stageUsage ? ` · ${formatTokens(this.stageUsage.total)} · $${this.stageUsage.cost.toFixed(2)}` : "";
-    const header = `${formatWorkflowHeader(this.title, this.stage, this.status, this.model)} (${elapsed}${turnPart}${usagePart})`;
+    // The widget header omits the model: the footer status line already names it, and rows tag deviations.
+    const header = `${formatWorkflowHeader(this.title, this.stage, this.status)} (${elapsed}${turnPart}${usagePart})`;
     const lines: string[] = [header, `  Stage: ${this.activity}`];
 
     if (this.recent.length) {
-      lines.push(`  Recent: ${this.recent.join(" | ")}`);
+      lines.push(truncate(`  Recent: ${this.recent.join(" | ")}`, maxWidgetLine));
     }
 
     if (this.subagents.length) {
-      const running = this.subagents.filter((s) => s.status === "running").length;
+      const running = this.subagents.filter((s) => s.status === "running");
       const done = this.subagents.filter((s) => s.status === "done").length;
-      const failed = this.subagents.filter((s) => s.status === "failed").length;
+      const failed = this.subagents.filter((s) => s.status === "failed");
       const summaryParts = [];
-      if (running) summaryParts.push(`${running} running`);
+      if (running.length) summaryParts.push(`${running.length} running`);
       if (done) summaryParts.push(`${done} done`);
-      if (failed) summaryParts.push(`${failed} failed`);
-      lines.push(`  Subagents (${summaryParts.join(", ")}):`);
-      for (const sub of this.subagents) {
-        const icon = sub.status === "running" ? "●" : sub.status === "done" ? "✓" : "✗";
-        const dur = formatDuration((sub.endedAt ?? now) - sub.startedAt);
-        const subModel = sub.model ? ` [${sub.model}]` : "";
-        lines.push(`    ${icon} ${sub.label}${subModel} (${dur}) · ${sub.activity}`);
-      }
+      if (failed.length) summaryParts.push(`${failed.length} failed`);
+      lines.push(`  Subagents: ${summaryParts.join(" · ")}`);
+      const row = (sub: SubagentState, icon: string) => {
+        // Only deviations from the stage model earn a per-row tag; a parallel wave usually shares one model.
+        const subModel = sub.model && sub.model !== this.model ? ` [${sub.model}]` : "";
+        const dur = formatClock((sub.endedAt ?? now) - sub.startedAt);
+        return truncate(`    ${icon} ${sub.label}${subModel} (${dur}) · ${sub.activity}`, maxWidgetLine);
+      };
+      const capped = (subs: SubagentState[], icon: string) => {
+        for (const sub of subs.slice(0, maxSubagentRows)) lines.push(row(sub, icon));
+        if (subs.length > maxSubagentRows) lines.push(`    … +${subs.length - maxSubagentRows} more`);
+      };
+      capped(running, "●");
+      capped(failed, "✗");
     }
 
     this.ctx.ui.setWidget(workflowStatusKey, lines);

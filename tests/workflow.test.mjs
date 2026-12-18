@@ -1047,7 +1047,7 @@ test("real Pi lists pre-run execution plan without Operation aborted and streams
   assert.ok(resumedPlan.includes(`Workflow \`${id}\` (resumed from saved session)`), `missing resumed plan: ${resumedPlan}`);
   const joined = widgets.filter(Array.isArray).map((lines) => lines.join("\n"));
   assert.ok(joined.some((text) => text.includes(`Workflow ${id} · design · running`)), `missing stage widget: ${joined.join("\n---\n")}`);
-  assert.ok(joined.some((text) => text.includes("Subagents (") && text.includes("project-design (api)")), `missing subagent widget: ${joined.join("\n---\n")}`);
+  assert.ok(joined.some((text) => text.includes("Subagents: 1 running") && text.includes("project-design (api)")), `missing subagent widget: ${joined.join("\n---\n")}`);
   assert.ok(joined.some((text) => / · \d+(?:\.\d+)?[kM]? · \$\d+\.\d{2}\)/.test(text)), `missing stage usage in widget: ${joined.join("\n---\n")}`);
   assert.equal(widgets.at(-1), undefined, "expected widget to be cleared when workflow pauses");
 });

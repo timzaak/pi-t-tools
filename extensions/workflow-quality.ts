@@ -8,7 +8,6 @@ import { selectModel, type ModelConfig, type Selection } from "./workflow-models
 import type { WorkflowProgress } from "./workflow-progress.ts";
 import { toStageUsage, type ChildSessionStats } from "./workflow-usage.ts";
 
-/** The quality stages shared by the /workflow delivery cycle and the /finish close-out chain. */
 export type QualityStage = "simplify" | "review" | "push";
 
 export const qualityStages: readonly QualityStage[] = ["simplify", "review", "push"];
@@ -19,7 +18,6 @@ export function isQualityStage(stage: string): stage is QualityStage {
   return (qualityStages as readonly string[]).includes(stage);
 }
 
-/** Guide text for the quality stages, shared by /workflow and /finish. */
 export function qualityStageGuide(stage: QualityStage): string {
   switch (stage) {
     case "simplify":
@@ -31,7 +29,6 @@ export function qualityStageGuide(stage: QualityStage): string {
   }
 }
 
-/** Project-config injection scope for the quality stages, shared by /workflow and /finish. */
 export const qualityConfigFilter: ProjectConfigFilter = { guideTopics: ["core"], protocolStages: ["core", "quality"] };
 
 /**
@@ -60,12 +57,10 @@ export async function ask(ctx: ExtensionContext, pending: Question, signal?: Abo
   return (await ctx.ui.input(pending.question, undefined, dialog))?.trim() || undefined;
 }
 
-/** Prompt line pointing the review stage at the preceding simplify report. */
 export function simplifyReportPrompt(report: string | undefined): string[] {
   return report ? [`Preceding simplify report to read before reviewing: ${JSON.stringify(report)}.`] : [];
 }
 
-/** Prompt tail shared by the quality stages of /workflow and /finish. */
 export function qualityPromptTail(stage: QualityStage): string[] {
   return [
     ...(stage !== "push" ? [
@@ -78,7 +73,6 @@ export function qualityPromptTail(stage: QualityStage): string[] {
   ];
 }
 
-/** Startup checks and source/config resolution shared by /workflow and /finish. */
 export async function resolveStageRuntime(
   pi: ExtensionAPI, ctx: ExtensionContext,
 ): Promise<{ source: string; models?: unknown; projectConfig: ProjectConfig | undefined }> {

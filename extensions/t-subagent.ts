@@ -22,11 +22,21 @@ const SCOUT_PROMPT = [
   "Do not speculate without evidence. Do not claim to have modified files or run commands.",
 ].join("\n\n");
 
-const subagentTask = Type.Object({
-  role: Type.Optional(Type.String({ minLength: 1 })),
+const baseTaskFields = {
   task: Type.String({ minLength: 1 }),
   label: Type.Optional(Type.String({ minLength: 1 })),
   allowResearchMcp: Type.Optional(Type.Boolean()),
+};
+
+const scoutTask = Type.Object(baseTaskFields);
+
+const scoutParams = Type.Object({
+  tasks: Type.Array(scoutTask, { minItems: 1, maxItems: 8 }),
+});
+
+const subagentTask = Type.Object({
+  role: Type.String({ minLength: 1 }),
+  ...baseTaskFields,
 });
 
 const subagentParams = Type.Object({
@@ -36,6 +46,11 @@ const subagentParams = Type.Object({
 type TaskInput = Static<typeof subagentTask>;
 type ResolvedSelection = { model: Model; thinkingLevel: Selection["thinkingLevel"] };
 type ResearchServer = Pick<ReturnType<ExtensionAPI["getMcpServers"]>[number], "name" | "config">;
+type DispatchKind = "scout" | "role";
+const DISPATCH_MODES: Record<DispatchKind, { label: string; needsSource: boolean }> = {
+  scout: { label: "Scout", needsSource: false },
+  role: { label: "Subagents", needsSource: true },
+};
 type SharedRunContext = {
   agentDir: string;
   baseModel: Model;
@@ -121,31 +136,11 @@ async function loadResearchMcpServers(
   return result;
 }
 
-async function resolveRolePrompt(
-  role: string, source: string | undefined, projectConfigPrompt: string | undefined,
-): Promise<string> {
-  let body: string;
-  if (role === "scout") {
-    body = SCOUT_PROMPT;
-  } else {
-    if (!slugPattern.test(role)) throw new Error(`Invalid subagent role name: ${role}.`);
-    if (!source) throw new Error(`Cannot load role "${role}": t-tools source is not configured.`);
-    const rolePath = join(source, "agents", `${role}.md`);
-    try {
-      const roleText = await readFile(rolePath, "utf8");
-      body = `# Agent Role: ${role}\n${roleText}`;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "EISDIR" || code === "ENOTDIR") {
-        throw new Error(`agent "${role}" 未注册`);
-      }
-      throw error;
-    }
-  }
+function formatRolePrompt(
+  body: string, source: string | undefined, projectConfigPrompt: string | undefined, readProtocols: boolean,
+): string {
   const sourceHint = source
-    ? [role === "scout"
-        ? `Resolve \${CLAUDE_PLUGIN_ROOT} and \${T_TOOLS_ROOT} to ${JSON.stringify(toPosix(source))}.`
-        : `Resolve \${CLAUDE_PLUGIN_ROOT} and \${T_TOOLS_ROOT} to ${JSON.stringify(toPosix(source))}. Read referenced protocols and project AGENTS.md as applicable.`]
+    ? [`Resolve \${CLAUDE_PLUGIN_ROOT} and \${T_TOOLS_ROOT} to ${JSON.stringify(toPosix(source))}.${readProtocols ? " Read referenced protocols and project AGENTS.md as applicable." : ""}`]
     : [];
   return [
     body,
@@ -154,13 +149,38 @@ async function resolveRolePrompt(
   ].join("\n\n");
 }
 
-function getRolePrompt(shared: SharedRunContext, role: string): Promise<string> {
-  let pending = shared.rolePrompts.get(role);
+async function resolveRolePrompt(
+  kind: DispatchKind, role: string, source: string | undefined, projectConfigPrompt: string | undefined,
+): Promise<string> {
+  if (kind === "scout") {
+    return formatRolePrompt(SCOUT_PROMPT, source, projectConfigPrompt, false);
+  }
+  if (role === "scout") {
+    throw new Error('"scout" is not a t-tools role; use tools.scout instead.');
+  }
+  if (!slugPattern.test(role)) throw new Error(`Invalid subagent role name: ${role}.`);
+  if (!source) throw new Error(`Cannot load role "${role}": t-tools source is not configured.`);
+  const rolePath = join(source, "agents", `${role}.md`);
+  try {
+    const roleText = await readFile(rolePath, "utf8");
+    return formatRolePrompt(`# Agent Role: ${role}\n${roleText}`, source, projectConfigPrompt, true);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "EISDIR" || code === "ENOTDIR") {
+      throw new Error(`agent "${role}" 未注册`);
+    }
+    throw error;
+  }
+}
+
+function getRolePrompt(shared: SharedRunContext, kind: DispatchKind, role: string): Promise<string> {
+  const key = `${kind}:${role}`;
+  let pending = shared.rolePrompts.get(key);
   if (!pending) {
-    pending = resolveRolePrompt(role, shared.source, shared.projectConfigPrompt);
-    shared.rolePrompts.set(role, pending);
+    pending = resolveRolePrompt(kind, role, shared.source, shared.projectConfigPrompt);
+    shared.rolePrompts.set(key, pending);
     pending.catch(() => {
-      if (shared.rolePrompts.get(role) === pending) shared.rolePrompts.delete(role);
+      if (shared.rolePrompts.get(key) === pending) shared.rolePrompts.delete(key);
     });
   }
   return pending;
@@ -169,11 +189,12 @@ function getRolePrompt(shared: SharedRunContext, role: string): Promise<string> 
 async function runReadOnlyTask(
   ctx: ExtensionContext,
   shared: SharedRunContext,
+  kind: DispatchKind,
   index: number,
   input: TaskInput,
   signal?: AbortSignal,
 ): Promise<TaskOutcome> {
-  const role = input.role?.trim() || "scout";
+  const role = input.role.trim();
   const label = input.label?.trim() || undefined;
   const researchServers = input.allowResearchMcp ? shared.researchServers : [];
   const enableResearchMcp = researchServers.length > 0;
@@ -183,7 +204,7 @@ async function runReadOnlyTask(
   try {
     signal?.throwIfAborted();
     selection = pickModel(ctx, shared.modelConfig, shared.baseModel, role);
-    const rolePrompt = await getRolePrompt(shared, role);
+    const rolePrompt = await getRolePrompt(shared, kind, role);
     const settingsManager = SettingsManager.inMemory(
       enableResearchMcp ? shared.settings : undefined,
       enableResearchMcp ? { projectTrusted: shared.projectTrusted } : undefined,
@@ -272,68 +293,99 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
+async function dispatchReadOnlyTasks(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  kind: DispatchKind,
+  tasks: readonly TaskInput[],
+  toolSignal: AbortSignal | undefined,
+  onUpdate: Parameters<Parameters<ExtensionAPI["registerTool"]>[0]["execute"]>[3],
+) {
+  const { label, needsSource } = DISPATCH_MODES[kind];
+  const baseModel = ctx.model;
+  if (!baseModel) throw new Error(`Select a configured Pi model before dispatching ${label}.`);
+  let source: string | undefined;
+  let modelConfig: ModelConfig = {};
+  let projectConfigPrompt: string | undefined;
+  let resolved: { root: string; models?: unknown } | undefined;
+  try {
+    resolved = await resolveSource(ctx.cwd, { models: true });
+  } catch (error) {
+    const missing = error instanceof Error && error.message.startsWith("Set T_TOOLS_ROOT");
+    if (needsSource || !missing) throw error;
+  }
+  if (resolved) {
+    modelConfig = readModelConfig(resolved.models);
+    source = resolved.root;
+    const projectConfig = await loadProjectConfig(ctx.cwd, source);
+    projectConfigPrompt = projectConfig ? formatProjectConfigPrompt(projectConfig) : undefined;
+  }
+  const agentDir = getAgentDir();
+  const wantsResearchMcp = tasks.some((t) => t.allowResearchMcp);
+  const projectTrusted = wantsResearchMcp ? ctx.isProjectTrusted() : undefined;
+  const researchServers = wantsResearchMcp
+    ? await loadResearchMcpServers(pi, agentDir, ctx.cwd, projectTrusted === true)
+    : [];
+  const shared: SharedRunContext = {
+    agentDir,
+    baseModel,
+    source,
+    modelConfig,
+    projectConfigPrompt,
+    rolePrompts: new Map(),
+    researchServers,
+    settings: researchServers.length > 0 ? pi.getSettings() : undefined,
+    projectTrusted,
+  };
+  const completed: TaskOutcome[] = [];
+  const outcomes = await mapWithConcurrency(tasks, MAX_CONCURRENCY, async (input, index) => {
+    const outcome = await runReadOnlyTask(ctx, shared, kind, index, input, toolSignal);
+    completed.push(outcome);
+    onUpdate?.({
+      content: [{ type: "text", text: `${label} completed: ${completed.length}/${tasks.length}` }],
+      details: { completed: completed.length, total: tasks.length, last: outcome },
+    });
+    return outcome;
+  });
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(outcomes) }],
+    details: outcomes,
+  };
+}
+
 export function registerSubagentTool(pi: ExtensionAPI): void {
   pi.registerTool({
-    name: "t_subagent",
-    label: "Run read-only subagents",
+    name: "scout",
+    label: "Run read-only scout",
     description:
-      "Dispatch 1-8 independent read-only subagents (read/grep/find/ls only, isolated in-memory context, max 4 concurrent). " +
-      'Use role "scout" (default) for codebase search/summarization, or pass a t-tools role name (e.g. simplify-reviewer, review-finder, review-verifier, project-design) to load ${T_TOOLS_ROOT}/agents/<role>.md. ' +
+      "Dispatch 1-8 independent read-only codebase scout sessions (read/grep/find/ls only, isolated in-memory context, max 4 concurrent) for fast search and summarization. " +
+      "Model resolves from models.roles.scout, then models.default, then the current session model. " +
+      "Set allowResearchMcp: true only when the task needs context7 docs or web-search via Codemode.",
+    exposure: "codemode",
+    executionMode: "sequential",
+    parameters: scoutParams,
+    async execute(_id, { tasks }, toolSignal, onUpdate, ctx) {
+      return dispatchReadOnlyTasks(
+        pi, ctx, "scout",
+        tasks.map((task) => ({ ...task, role: "scout" })),
+        toolSignal, onUpdate,
+      );
+    },
+  });
+
+  pi.registerTool({
+    name: "t_subagent",
+    label: "Run t-tools role subagents",
+    description:
+      "Dispatch 1-8 independent read-only t-tools role sessions (read/grep/find/ls only, isolated in-memory context, max 4 concurrent). " +
+      "Pass a required t-tools role name (e.g. simplify-reviewer, review-finder, review-verifier, project-design) to load ${T_TOOLS_ROOT}/agents/<role>.md. " +
+      "For general codebase search/summarization without a t-tools role, use tools.scout instead. " +
       "Set allowResearchMcp: true only when the task needs context7 docs or web-search via Codemode.",
     exposure: "codemode",
     executionMode: "sequential",
     parameters: subagentParams,
     async execute(_id, { tasks }, toolSignal, onUpdate, ctx) {
-      const baseModel = ctx.model;
-      if (!baseModel) throw new Error("Select a configured Pi model before dispatching subagents.");
-      let source: string | undefined;
-      let modelConfig: ModelConfig = {};
-      let projectConfigPrompt: string | undefined;
-      const needsSource = tasks.some((t) => (t.role?.trim() || "scout") !== "scout");
-      let resolved: { root: string; models?: unknown } | undefined;
-      try {
-        resolved = await resolveSource(ctx.cwd, { models: true });
-      } catch (error) {
-        const missing = error instanceof Error && error.message.startsWith("Set T_TOOLS_ROOT");
-        if (needsSource || !missing) throw error;
-      }
-      if (resolved) {
-        modelConfig = readModelConfig(resolved.models);
-        source = resolved.root;
-        const projectConfig = await loadProjectConfig(ctx.cwd, source);
-        projectConfigPrompt = projectConfig ? formatProjectConfigPrompt(projectConfig) : undefined;
-      }
-      const agentDir = getAgentDir();
-      const wantsResearchMcp = tasks.some((t) => t.allowResearchMcp);
-      const projectTrusted = wantsResearchMcp ? ctx.isProjectTrusted() : undefined;
-      const researchServers = wantsResearchMcp
-        ? await loadResearchMcpServers(pi, agentDir, ctx.cwd, projectTrusted === true)
-        : [];
-      const shared: SharedRunContext = {
-        agentDir,
-        baseModel,
-        source,
-        modelConfig,
-        projectConfigPrompt,
-        rolePrompts: new Map(),
-        researchServers,
-        settings: researchServers.length > 0 ? pi.getSettings() : undefined,
-        projectTrusted,
-      };
-      const completed: TaskOutcome[] = [];
-      const outcomes = await mapWithConcurrency(tasks, MAX_CONCURRENCY, async (input, index) => {
-        const outcome = await runReadOnlyTask(ctx, shared, index, input, toolSignal);
-        completed.push(outcome);
-        onUpdate?.({
-          content: [{ type: "text", text: `Subagents completed: ${completed.length}/${tasks.length}` }],
-          details: { completed: completed.length, total: tasks.length, last: outcome },
-        });
-        return outcome;
-      });
-      return {
-        content: [{ type: "text", text: JSON.stringify(outcomes) }],
-        details: outcomes,
-      };
+      return dispatchReadOnlyTasks(pi, ctx, "role", tasks, toolSignal, onUpdate);
     },
   });
 }

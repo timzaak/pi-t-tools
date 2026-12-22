@@ -640,7 +640,7 @@ test("real Pi rejects an unusable workflow model config before starting a stage"
   const requests = [];
   const cases = [
     [{ models: { stages: { desgin: "fixture/workflow-test" } } }, /unknown stages desgin\. Valid: .*design.*implementation.*web-demo/],
-    [{ models: { roles: { reviewer: "fixture/workflow-test" } } }, /unknown roles reviewer\. Valid: design, accept, simplify-reviewer, review-finder, review-verifier/],
+    [{ models: { roles: { reviewer: "fixture/workflow-test" } } }, /unknown roles reviewer\. Valid: design, accept, scout, simplify-reviewer, review-finder, review-verifier/],
     [{ models: { default: "fixture/missing-model" } }, /Workflow model for default "fixture\/missing-model" is not an available model/],
     [{ models: { stages: 3 } }, /stages must map names to "provider\/id" strings/],
   ];

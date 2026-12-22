@@ -65,6 +65,7 @@ test("Pi loads the package and routes t-tools commands", { timeout: 30_000 }, as
   assert.ok(routed.message.includes(JSON.stringify(source.split(sep).join("/"))));
   assert.ok(routed.message.includes(JSON.stringify('"项目名称" --phase implementation')));
   assert.match(routed.message, /use Pi Codemode.*describeNamespace\(\)/);
+  assert.match(routed.message, /tools\.scout\(/);
   assert.match(routed.message, /tools\.t_subagent\(/);
 
   await writeFile(projectConfig, JSON.stringify({

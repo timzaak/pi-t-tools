@@ -94,7 +94,7 @@ git clone git@github.com:timzaak/web-dev-skills.git ~/code/web-dev-skills
 模型引用使用 Pi 的 `provider/id` 格式，必须带 provider 前缀，可追加 `:thinking`（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`）指定思考等级。可用模型以 Pi 中已登录或已配置凭据的为准，用 `/model` 查看列表。未写 `:thinking` 时沿用当前会话的思考等级。
 
 - `stages` 的键：`decision`、`research`、`prd`、`design`、`simplify`、`review`、`push`，以及目标项目 `.agents/t-tools.json` 的 `supported_phases` 声明的交付阶段 id（如 `backend`、`frontend`、`implementation`、`pi`、`web-demo`）。其中 `simplify`、`review`、`push` 三个键同样配置 `/finish` 收尾链。
-- `roles` 的键：`design`（模块设计起草）、`accept`（独立验收）、`simplify-reviewer`、`review-finder`、`review-verifier`，对应各阶段派发的只读子会话。
+- `roles` 的键：`design`（模块设计起草）、`accept`（独立验收）、`scout`（`tools.scout` 只读代码库搜索）、`simplify-reviewer`、`review-finder`、`review-verifier`，对应各阶段或 `/t-tool` 派发的只读子会话。
 - 解析顺序：`roles` 中该角色的配置，其次所在阶段在 `stages` 中的配置，再次 `default`，都没有时继承当前 Pi 会话的模型。
 
 `/workflow` 与 `/finish` 启动时会校验键名和每个模型是否可用，不合法时报告具体错误且不启动任何阶段；状态栏会显示当前阶段实际使用的模型。即使 `root` 来自环境变量，`models` 仍从该文件读取。该文件按机器生效且已被 Git 忽略，由 `t-init` 写入；重跑 `t-init` 只更新 `root` 与 `revision`，保留 `models` 段。

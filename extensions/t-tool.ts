@@ -47,7 +47,7 @@ export default function tTool(pi: ExtensionAPI) {
           [
             skillPrompt(root, name, skillArgs, projectConfig),
             ...(hasCodemode
-              ? ['For read-only subagent dispatch (codebase scout, or t-tools read-only roles such as simplify-reviewer, review-finder, review-verifier, project-design), use Codemode tools.t_subagent({ tasks: [{ role, task, label, allowResearchMcp }] }). It runs 1-8 isolated read-only sessions (read/grep/find/ls only, max 4 concurrent) and injects ${T_TOOLS_ROOT}/agents/<role>.md automatically. Set allowResearchMcp: true only for tasks that need context7 docs or web-search.']
+              ? ['For fast read-only codebase search/summarization, use Codemode tools.scout({ tasks: [{ task, label, allowResearchMcp }] }). For t-tools read-only roles (such as simplify-reviewer, review-finder, review-verifier, project-design), use Codemode tools.t_subagent({ tasks: [{ role, task, label, allowResearchMcp }] }), which injects ${T_TOOLS_ROOT}/agents/<role>.md automatically. Both run 1-8 isolated read-only sessions (read/grep/find/ls only, max 4 concurrent); set allowResearchMcp: true only for tasks that need context7 docs or web-search.']
               : []),
           ].join("\n"),
           { deliverAs: "followUp" },

@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fixture, textOf, toolCall } from "./fixture.mjs";
 
-test("t_subagent runs read-only scout and t-tools roles in parallel isolated sessions", { timeout: 60_000 }, async (t) => {
+test("scout and t_subagent run separately in parallel isolated read-only sessions", { timeout: 60_000 }, async (t) => {
   const seenRoles = [];
   const f = await fixture(t, (request) => {
     const messages = request.messages;
@@ -24,13 +24,18 @@ test("t_subagent runs read-only scout and t-tools roles in parallel isolated ses
 
     const toolMessages = messages.filter((item) => item.role === "tool");
     if (toolMessages.length === 0) {
-      const code = `return await tools.t_subagent(${JSON.stringify({
-        tasks: [
-          { task: "Find the entry point", label: "scout-1" },
-          { role: "simplify-reviewer", task: "Check duplication", label: "simp-1" },
-          { role: "no-such-role", task: "Should fail gracefully", label: "missing-1" },
-        ],
-      })});`;
+      const code = `return {
+  scout: await tools.scout(${JSON.stringify({
+    tasks: [{ task: "Find the entry point", label: "scout-1" }],
+  })}),
+  subagent: await tools.t_subagent(${JSON.stringify({
+    tasks: [
+      { role: "simplify-reviewer", task: "Check duplication", label: "simp-1" },
+      { role: "scout", task: "Should redirect to scout", label: "wrong-role-1" },
+      { role: "no-such-role", task: "Should fail gracefully", label: "missing-1" },
+    ],
+  })}),
+};`;
       return toolCall(request, "codemode", { code });
     }
     return { content: `DONE:${toolMessages.map(textOf).join("|")}` };
@@ -54,12 +59,16 @@ test("t_subagent runs read-only scout and t-tools roles in parallel isolated ses
   assert.equal(reviewer.hasRoleBody, true, "expected t-tools role body injected");
   assert.deepEqual(reviewer.tools.sort(), ["find", "grep", "ls", "read"]);
 
-  assert.ok(final.includes("subagent-ok:scout"));
-  assert.ok(final.includes("subagent-ok:simplify-reviewer"));
-  assert.ok(final.includes('agent \\"no-such-role\\" 未注册') || final.includes('agent "no-such-role" 未注册'));
+  const payload = JSON.parse(final.slice(final.indexOf("{")));
+  const scoutOutcomes = JSON.parse(payload.scout);
+  const subagentOutcomes = JSON.parse(payload.subagent);
+  assert.equal(scoutOutcomes[0].output, "subagent-ok:scout");
+  assert.equal(subagentOutcomes[0].output, "subagent-ok:simplify-reviewer");
+  assert.match(subagentOutcomes[1].error, /use tools\.scout instead/);
+  assert.equal(subagentOutcomes[2].error, 'agent "no-such-role" 未注册');
 });
 
-test("t_subagent allowResearchMcp enables Codemode with only allowlisted research MCPs", { timeout: 60_000 }, async (t) => {
+test("scout allowResearchMcp enables Codemode with only allowlisted research MCPs", { timeout: 60_000 }, async (t) => {
   const seen = [];
   const f = await fixture(t, (request) => {
     const messages = request.messages;
@@ -74,7 +83,7 @@ test("t_subagent allowResearchMcp enables Codemode with only allowlisted researc
     }
     const toolMessages = messages.filter((item) => item.role === "tool");
     if (toolMessages.length === 0) {
-      const code = `return await tools.t_subagent(${JSON.stringify({
+      const code = `return await tools.scout(${JSON.stringify({
         tasks: [{ task: "Check library docs", allowResearchMcp: true }],
       })});`;
       return toolCall(request, "codemode", { code });
@@ -93,7 +102,7 @@ test("t_subagent allowResearchMcp enables Codemode with only allowlisted researc
   assert.deepEqual(seen[0].tools.sort(), ["find", "grep", "ls", "read"]);
 });
 
-test("t_subagent loads allowlisted mcp.json servers, skips disabled and non-research servers", { timeout: 60_000 }, async (t) => {
+test("scout loads allowlisted mcp.json servers, skips disabled and non-research servers", { timeout: 60_000 }, async (t) => {
   const seen = [];
   let markerPath = "";
   const f = await fixture(t, (request) => {
@@ -110,7 +119,7 @@ test("t_subagent loads allowlisted mcp.json servers, skips disabled and non-rese
     }
     const toolMessages = messages.filter((item) => item.role === "tool");
     if (toolMessages.length === 0) {
-      const code = `return await tools.t_subagent(${JSON.stringify({
+      const code = `return await tools.scout(${JSON.stringify({
         tasks: [{ task: "Check allowlisted docs", allowResearchMcp: true }],
       })});`;
       return toolCall(request, "codemode", { code });

@@ -42,7 +42,7 @@ export const qualityConfigFilter: ProjectConfigFilter = { guideTopics: ["core"],
 export function modelConfigKeys(catalog: { supported: readonly string[] }): { stages: string[]; roles: string[] } {
   return {
     stages: ["decision", "research", "prd", "design", ...qualityStages, ...catalog.supported],
-    roles: ["design", "accept", ...qualityRoles],
+    roles: ["design", "accept", "scout", ...qualityRoles],
   };
 }
 

@@ -14,20 +14,22 @@
 - `US-PI-005` 按项目路由指南与协议，P0。 [来源](../../user-stories/core/pi-t-tools.md#us-pi-005)
 - `US-PI-006` 向运行中的工作流推送补充指引，P0。 [来源](../../user-stories/core/pi-t-tools.md#us-pi-006)
 - `US-PI-007` 对当前变更一次性跑质量收尾链，P0。 [来源](../../user-stories/core/pi-t-tools.md#us-pi-007)
+- `US-PI-008` 在独立会话中派发只读 subagent，P0。 [来源](../../user-stories/core/pi-t-tools.md#us-pi-008)
 
-七个故事的角色均为 Pi 项目开发者。
+八个故事的角色均为 Pi 项目开发者。
 
 ### 1.2 优先级汇总
 
 | 优先级 | 数量 | 故事 |
 | --- | ---: | --- |
-| P0 | 7 | US-PI-001、US-PI-002、US-PI-003、US-PI-004、US-PI-005、US-PI-006、US-PI-007 |
+| P0 | 8 | US-PI-001、US-PI-002、US-PI-003、US-PI-004、US-PI-005、US-PI-006、US-PI-007、US-PI-008 |
 
 ## 2. 范围界定
 
 ### 2.1 包含功能
 
 - 从 Pi 列出并调用配置的 t-tools 源提供的单个 skill。
+- 独立会话/单跑 `/t-tool` 场景内置轻量级只读 subagent 派发工具 `t_subagent`：支持内置 `scout` 角色与 `t-tools` 只读角色（自动注入 `${T_TOOLS_ROOT}/agents/<role>.md`），并可按任务 opt-in 透传白名单调研 MCP（`context7`、`web-search`）。
 - 按项目根目录的 `.agents/t-tools.json` 校验并注入适用的指南、协议与本地覆写/追加。
 - 按任务 ID 推进工作流、处理人工裁决、暂停和恢复。
 - 工作流运行期间直接输入补充指引，推送到正在运行的阶段会话；无活跃阶段会话时排队给下一阶段。
@@ -40,10 +42,11 @@
 - 各 t-tools skill 自身的领域规则和交付内容由所选 t-tools 源定义。
 - 正式 PRD 和用户故事通过独立发布入口维护，由开发者单独触发。
 - `/finish` 不推进阶段也不保留恢复状态：阻塞、中断或问题未作答都终止整链，重跑从 `t-simplify` 开始。
+- `t_subagent` 仅覆盖只读派发（`read`/`grep`/`find`/`ls` 及可选调研 MCP）；可写文件或执行命令的 subagent 暂不包含，后续如需支持将单独定义权限边界。
 
 ### 2.3 依赖项
 
-- 目标项目的 Pi 会话需要加载扩展并配置可用的 t-tools 源。工作流需要启用 Codemode，阶段按实际需要使用项目配置的 MCP 能力。
+- 目标项目的 Pi 会话需要加载扩展并配置可用的 t-tools 源。工作流与 `t_subagent` 需要启用 Codemode；MCP 可按需配置在项目级 `.pi/mcp.json` 或全局级 `~/.pi/agent/mcp.json`（推荐将 `context7`、`web-search` 放在全局）。
 - 自动交付需要当前分支配置 Git 上游，且目标项目的本地 CI 可运行。
 
 ## 3. 需求概述
@@ -60,6 +63,7 @@
 - 每个适用的 Demo 阶段通过验收后，工作流跳过 `t-review`，仅运行 `t-simplify` 和 `t-push`，由本地 CI 与远端确认交付。
 - 运行期间输入的文本是补充指引而不是新对话轮次：有活跃阶段会话时在当前回合的工具调用结束后、下一次模型调用前注入，阶段消化后须重新通过门禁；无活跃会话时排队给下一阶段。指引随阶段通过清空，暂停恢复后由新阶段会话重新带入。
 - `/finish` 是无状态的轻量收尾链入口：三阶段在各自独立会话执行，交互与质量阶段一致（弹问、Esc 中断、运行中输入注入指引并使门禁重检）；与 `/workflow` 双向互斥；评审范围内（`.ai/` 除外）无变更时拒绝启动；阻塞、中断或问题未作答都终止整链，重跑从 `t-simplify` 开始。
+- `t_subagent` 无需外部安装全局 `subagent` 扩展，每次调用在独立内存会话中并发运行（单批 1–8 个任务，最多 4 并发），严格限制为只读工具；模型按 `models.roles[role]` → `models.default` → 当前会话模型解析。开启 `allowResearchMcp: true` 时仅白名单透传 `context7` 与 `web-search`，不透传其他 MCP（如 `figma`、`chrome-devtools`）。
 
 ### 4.2 关键状态与异常
 
@@ -77,12 +81,15 @@
 | 评审范围内无变更时运行 /finish | Pi 提示没有可收尾的变更，不启动任何阶段会话。 |
 | /finish 运行中问题未作答、被中断或阶段阻塞 | 整链终止并提示重跑 /finish；重跑从 t-simplify 开始，不保留恢复状态。 |
 | /finish 与 /workflow 同时触发 | 后启动的一方被拒绝，Pi 提示等待当前回合或工作流结束。 |
+| `t_subagent` 指定未注册角色 | 仅该子任务返回 `agent "<role>" 未注册`，同批其他任务不受影响。 |
+| `t_subagent` 开启 `allowResearchMcp` 但会话未配置调研 MCP | 提示当前会话缺少 `context7` / `web-search`，要求子代理报告缺失能力而非猜测。 |
 
 ## 5. 功能需求
 
 ### 5.1 核心需求
 
-- `/t-tool` 无参数时列出可用 skill。有参数时在当前 Pi 会话调用指定 skill，并把原始业务参数交给它。
+- `/t-tool` 无参数时列出可用 skill。有参数时在当前 Pi 会话调用指定 skill，并把原始业务参数交给它；提示中指引模型通过 `tools.t_subagent` 派发只读 `scout` / `t-tools` 角色子代理。
+- `t_subagent` 工具支持批量只读任务（`role` 默认 `scout`、`task`、可选 `label` 与 `allowResearchMcp`），不依赖外部 `subagent` 扩展，供 `/t-tool t-simplify`、`t-review`、`t-design`、`t-tech-research` 等单跑场景与普通会话使用。
 - 项目根目录存在 `.agents/t-tools.json` 时，`/t-tool` 与 `/workflow` 校验后把指南/协议映射与本地覆写/追加注入 skill、阶段和只读子会话提示；无该文件时回退 t-tools 源默认映射。
 - `/workflow <task-id> <goal>` 启动任务。会话内无运行记录而磁盘已有该任务产物时，`/workflow <task-id>` 免目标接管：从 `.ai/` 产物推断当前阶段（最深到设计），goal 缺省取产物标题；给定目标时优先使用目标。开发者可暂停任务，并在原 Pi 会话通过任务 ID 恢复当前位置。
 - 工作流运行期间，开发者在原会话直接输入的文本作为补充指引处理：有活跃阶段会话时注入该会话并使门禁失效，无活跃会话时排队并在下一阶段提示中带入；超长文本截断后推送。
@@ -92,6 +99,7 @@
 ### 5.2 验收目标
 
 - 开发者可列出、调用 skill 并传入参数。错误名称和缺失配置均得到可操作的提示。
+- 开发者不安装外部 `subagent` 扩展即可在 `/t-tool` 或普通会话中通过 `t_subagent` 并发派发只读 `scout` 与 `t-tools` 角色子代理；未注册角色单独报错不拖垮同批任务；开启 `allowResearchMcp: true` 时仅透传 `context7` / `web-search`。
 - 开发者重新打开原 Pi 会话并恢复任务时，可以答复原待办问题并继续推进。阶段缺少必要能力时暂停并报告原因。
 - 开发者在工作流运行期间直接输入补充指引时，指引送达正在运行的阶段会话并触发重新过门禁；无活跃阶段会话时排队给下一阶段，暂停恢复后不丢失。
 - 开发者在其它工具完成决策、PRD 或设计后，免目标接管任务并从对应阶段继续；无产物且无目标时得到要求目标的提示。

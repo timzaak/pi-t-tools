@@ -56,7 +56,7 @@ git clone git@github.com:timzaak/web-dev-skills.git ~/code/web-dev-skills
 
 ### MCP 接入
 
-服务器按 [t-tools README](https://github.com/timzaak/web-dev-skills) 的工具要求配置在 `.pi/mcp.json`。该文件含密钥，已 gitignore；首次使用复制 [`.pi/mcp.json.example`](.pi/mcp.json.example) 并填入密钥。进入 Pi 后打开 `/mcp` 查看连接状态并授权。
+服务器按 [t-tools README](https://github.com/timzaak/web-dev-skills) 的工具要求配置在 `.pi/mcp.json`（项目级）或 `~/.pi/agent/mcp.json`（全局级，所有项目共用——推荐把 `context7`、`web-search` 放这里）。该文件含密钥，已 gitignore；首次使用复制 [`.pi/mcp.json.example`](.pi/mcp.json.example) 并填入密钥。进入 Pi 后打开 `/mcp` 查看连接状态并授权。
 
 | MCP | 启用和验证 |
 | --- | --- |

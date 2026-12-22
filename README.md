@@ -56,7 +56,7 @@ Start Pi from the target project's root. The extension resolves the source in th
 
 ### MCP setup
 
-Servers are configured in `.pi/mcp.json` following the tool requirements in the [t-tools README](https://github.com/timzaak/web-dev-skills). The file holds secrets and is gitignored: copy [`.pi/mcp.json.example`](.pi/mcp.json.example), fill in your keys, then open `/mcp` inside Pi to check connections and authorize.
+Servers are configured in `.pi/mcp.json` (project-local) or `~/.pi/agent/mcp.json` (global, shared across all projects — recommended for `context7` and `web-search`) following the tool requirements in the [t-tools README](https://github.com/timzaak/web-dev-skills). The file holds secrets and is gitignored: copy [`.pi/mcp.json.example`](.pi/mcp.json.example), fill in your keys, then open `/mcp` inside Pi to check connections and authorize.
 
 | MCP | Enabling and verifying |
 | --- | --- |

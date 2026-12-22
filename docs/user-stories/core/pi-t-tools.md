@@ -248,3 +248,39 @@ Given /finish 正在运行
 When 我运行 /workflow
 Then Pi 提示等待当前回合或工作流结束，不启动工作流；/workflow 运行期间 /finish 同样被拒绝
 ```
+
+## US-PI-008
+
+**在独立会话中派发只读 subagent**
+
+**优先级**：P0
+
+**作为** Pi 项目开发者  
+**我希望**在单跑 /t-tool 或普通会话中无需安装外部 subagent 扩展即可并发派发只读 scout 与 t-tools 角色子代理，并按需透传调研 MCP  
+**从而**在不污染主会话上下文的情况下完成代码搜索整理、独立评审与外部文档调研
+
+### 派发 scout 与 t-tools 只读角色
+
+```gherkin
+Given Pi 已加载本扩展并启用 Codemode
+When 会话通过 Codemode 调用 tools.t_subagent 并传入 scout 或 t-tools 只读角色任务
+Then 每个任务在独立内存会话中并发执行（单批 1-8 个、最多 4 并发），仅暴露 read/grep/find/ls 只读工具
+And 指定 t-tools 角色时自动读取并注入 ${T_TOOLS_ROOT}/agents/<role>.md 全文
+```
+
+### 未注册角色容错
+
+```gherkin
+Given 批量任务中包含未在 ${T_TOOLS_ROOT}/agents/ 注册的角色
+When 调用 tools.t_subagent
+Then 仅该任务返回 agent "<role>" 未注册 错误，同批其他任务正常返回结果
+```
+
+### 按需透传调研 MCP
+
+```gherkin
+Given 调研任务设置了 allowResearchMcp: true
+When 当前 Pi 会话（项目级 .pi/mcp.json 或全局级 ~/.pi/agent/mcp.json）已配置 context7 或 web-search
+Then 子会话通过 Codemode 仅白名单透传 context7 与 web-search，不暴露 figma、chrome-devtools 或其他 MCP
+And 若当前会话未配置这两个调研 MCP，则明确提示缺少能力，要求子代理报告缺失而非猜测
+```

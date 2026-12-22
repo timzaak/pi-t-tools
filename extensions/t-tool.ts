@@ -3,6 +3,7 @@ import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { registerFinish } from "./finish.ts";
 import { loadProjectConfig } from "./project-config.ts";
+import { registerSubagentTool } from "./t-subagent.ts";
 import { hasSkill, resolveSource, skillPrompt } from "./t-tools-source.ts";
 import { message, registerWorkflow } from "./workflow.ts";
 
@@ -18,6 +19,7 @@ async function listSkills(root: string): Promise<string> {
 export default function tTool(pi: ExtensionAPI) {
   registerWorkflow(pi);
   registerFinish(pi);
+  registerSubagentTool(pi);
   pi.registerCommand("t-tool", {
     description: "Run a t-tools skill or list available skills",
     async handler(args, ctx) {
@@ -40,7 +42,16 @@ export default function tTool(pi: ExtensionAPI) {
         const projectConfig = name === "t-init"
           ? await loadProjectConfig(ctx.cwd, root).catch(() => undefined)
           : await loadProjectConfig(ctx.cwd, root);
-        pi.sendUserMessage(skillPrompt(root, name, skillArgs, projectConfig), { deliverAs: "followUp" });
+        const hasCodemode = pi.getAllTools().some((tool) => tool.name === "codemode");
+        pi.sendUserMessage(
+          [
+            skillPrompt(root, name, skillArgs, projectConfig),
+            ...(hasCodemode
+              ? ['For read-only subagent dispatch (codebase scout, or t-tools read-only roles such as simplify-reviewer, review-finder, review-verifier, project-design), use Codemode tools.t_subagent({ tasks: [{ role, task, label, allowResearchMcp }] }). It runs 1-8 isolated read-only sessions (read/grep/find/ls only, max 4 concurrent) and injects ${T_TOOLS_ROOT}/agents/<role>.md automatically. Set allowResearchMcp: true only for tasks that need context7 docs or web-search.']
+              : []),
+          ].join("\n"),
+          { deliverAs: "followUp" },
+        );
       } catch (error) {
         ctx.ui.notify(`t-tools: ${message(error)}`, "error");
       }

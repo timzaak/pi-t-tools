@@ -121,7 +121,7 @@ async function runWorker<S extends TSchema>(
     signal?.throwIfAborted();
     await session.prompt([
       `# Agent Role: ${role}\n${roleText}`,
-      `Resolve \${CLAUDE_PLUGIN_ROOT} to ${JSON.stringify(toPosix(source))}. Read the role's referenced protocols and project AGENTS.md as applicable.`,
+      `Resolve \${T_TOOLS_ROOT} and \${CLAUDE_PLUGIN_ROOT} to ${JSON.stringify(toPosix(source))}. Read the role's referenced protocols and project AGENTS.md as applicable.`,
       ...(projectConfig ? [formatProjectConfigPrompt(projectConfig, filter)] : []),
       "This is an independent read-only session. Do not read workflow state files or change any files. Finish by calling workflow_submit with the structured result.",
       instructions,
@@ -178,7 +178,7 @@ export async function draftModule(
   const role = await isFile(join(source, "agents", `${moduleRole}.md`)) ? moduleRole : "project-design";
   const result = await runWorker(ctx, selection, source, role, [
     `Design only module ${JSON.stringify(module)}. Its output path is ${JSON.stringify(output)}.`,
-    "Return task_completion and design_result per the design contract. On success return the full Markdown as document for the main session to validate and write.",
+    "Apply the Demo boundary in protocols/design-contract.md. Return task_completion and design_result per the design contract. On success return the full Markdown as document for the main session to validate and write.",
     `Handoff:\n${handoff}`,
   ].join("\n\n"), designOutput, projectConfig, { guideTopics: ["core", module], protocolStages: ["core", "design", module] }, signal, progress, `${role} (${module})`, (result) => {
     if (result.design_result.doc_path !== output) {
@@ -203,7 +203,7 @@ export async function reviewPhase(
 ) {
   const result = await runWorker(ctx, selection, source, role, [
     `Review ${JSON.stringify(feature)} phase ${phase} under the acceptance and verification-evidence contracts. Independently check the raw logs, coverage, and applicability. Reuse valid dev/test run evidence when the contract permits. Require a new execution only for missing or invalid evidence, or a requirement for an independent rerun. Mark a missing required check unverified and explain what the caller needs to run.`,
-    "Return task_completion per the acceptance contract plus a Markdown string report. Omit report_path; the extension will save the report unchanged.",
+    "Include a separate ux_acceptance gate per protocols/acceptance-contract.md. Check visible changes against PRD UX requirements and guides/product/ux.md independently of E2E results. Otherwise mark it not_applicable with scope evidence. For interactive demos verify user sign-off for the current flows in the phase plan. Return task_completion per the acceptance contract plus a Markdown string report. Omit report_path; the extension will save the report unchanged.",
     ...(upstreamPending.length ? [`Upstream scenarios to close: ${JSON.stringify(upstreamPending)}.`] : []),
     `Handoff:\n${handoff}`,
   ].join("\n\n"), reviewOutput, projectConfig, { guideTopics: ["core", phase], protocolStages: ["core", "execution", phase] }, signal, progress, `${role} (${phase})`, (result) => {
@@ -211,6 +211,9 @@ export async function reviewPhase(
       throw new Error("The verifier returned an incomplete acceptance report.");
     }
     const { gates, findings } = result.task_completion;
+    if (!gates.some((gate) => gate.name === "ux_acceptance")) {
+      throw new Error("The verifier must report a separate ux_acceptance gate.");
+    }
     const rejected = rejectionOf(result);
     const expected = rejected ? "REJECTED" : findings.length ? "ACCEPTED_WITH_IMPROVEMENTS" : "ACCEPTED";
     if (result.task_completion.acceptance_result !== expected ||

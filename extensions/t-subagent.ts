@@ -300,6 +300,7 @@ async function dispatchReadOnlyTasks(
   tasks: readonly TaskInput[],
   toolSignal: AbortSignal | undefined,
   onUpdate: Parameters<Parameters<ExtensionAPI["registerTool"]>[0]["execute"]>[3],
+  expectedSource?: string,
 ) {
   const { label, needsSource } = DISPATCH_MODES[kind];
   const baseModel = ctx.model;
@@ -314,6 +315,7 @@ async function dispatchReadOnlyTasks(
     const missing = error instanceof Error && error.message.startsWith("Set T_TOOLS_ROOT");
     if (needsSource || !missing) throw error;
   }
+  if (expectedSource && resolved?.root !== expectedSource) throw new Error("The workflow t-tools source changed.");
   if (resolved) {
     modelConfig = readModelConfig(resolved.models);
     source = resolved.root;
@@ -353,8 +355,8 @@ async function dispatchReadOnlyTasks(
   };
 }
 
-export function registerSubagentTool(pi: ExtensionAPI): void {
-  pi.registerTool({
+export function registerSubagentTool(pi: ExtensionAPI, workflow?: { source: string; kind: DispatchKind }): void {
+  if (!workflow || workflow.kind === "scout") pi.registerTool({
     name: "scout",
     label: "Run read-only scout",
     description:
@@ -368,12 +370,12 @@ export function registerSubagentTool(pi: ExtensionAPI): void {
       return dispatchReadOnlyTasks(
         pi, ctx, "scout",
         tasks.map((task) => ({ ...task, role: "scout" })),
-        toolSignal, onUpdate,
+        toolSignal, onUpdate, workflow?.source,
       );
     },
   });
 
-  pi.registerTool({
+  if (!workflow || workflow.kind === "role") pi.registerTool({
     name: "t_subagent",
     label: "Run t-tools role subagents",
     description:
@@ -385,7 +387,7 @@ export function registerSubagentTool(pi: ExtensionAPI): void {
     executionMode: "sequential",
     parameters: subagentParams,
     async execute(_id, { tasks }, toolSignal, onUpdate, ctx) {
-      return dispatchReadOnlyTasks(pi, ctx, "role", tasks, toolSignal, onUpdate);
+      return dispatchReadOnlyTasks(pi, ctx, "role", tasks, toolSignal, onUpdate, workflow?.source);
     },
   });
 }

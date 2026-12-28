@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { Type } from "typebox";
 import type { ProjectConfig, ProjectConfigFilter } from "./project-config.ts";
+import { registerSubagentTool } from "./t-subagent.ts";
 import { hasSkill, isFile, message, skillPrompt, toPosix } from "./t-tools-source.ts";
 import { draftModule, reviewPhase, type PendingVerification, type ReviewReceipt } from "./workflow-agent.ts";
 import { anyRunActive, registerRunGuards, registerRunProbe } from "./workflow-busy.ts";
@@ -66,7 +67,7 @@ function isDeliveryStage(stage: Stage, catalog: PhaseCatalog): boolean {
 
 function stageSkill(stage: Stage, catalog: PhaseCatalog): string | undefined {
   if (isBuiltinStage(stage)) return builtinSkills[stage];
-  return isDeliveryStage(stage, catalog) ? "t-super-run" : undefined;
+  return isDeliveryStage(stage, catalog) ? "t-run" : undefined;
 }
 
 function batchPhases(activePhases: Phase[], batch: DeliveryBatch, catalog: PhaseCatalog): Phase[] {
@@ -110,18 +111,18 @@ function stageGuide(run: Run, catalog: PhaseCatalog, targetPhase?: Phase): strin
     case "research":
       return "Save the technical research report and resolve any blocking decisions before returning to the Decision Brief.";
     case "prd":
-      return "Create or update the draft, close decisions, and run the skill's required validation.";
+      return "Create or update the draft and close decisions. For applicable UX review use tools.t_subagent with role prd-ux-reviewer per protocols/prd-ux-review-contract.md. Run the required validation.";
     case "design":
-      return `Determine the applicable delivery phases in execution order from .agents/t-tools.json supported_phases and protocols/task-phase-execution.md (supported: ${catalog.supported.join(", ")}). Use workflow_agent with kind design where independent module design is required. Pass the ordered applicable phases as phases to workflow_checkpoint.`;
+      return `Delegate read-only project exploration via tools.scout before designing. Determine the applicable delivery phases in execution order from .agents/t-tools.json supported_phases and protocols/task-phase-execution.md (supported: ${catalog.supported.join(", ")}). Use design §6 for Demo applicability and business assertions. Defer Demo files, selectors and steps to the Demo phase. Use workflow_agent with kind design where independent module design is required. Pass the ordered applicable phases as phases to workflow_checkpoint.`;
     case "simplify":
     case "review":
     case "push":
       return qualityStageGuide(run.stage);
     default:
       if (isDemoPhase(catalog, run.stage)) {
-        return `Execute the ${run.stage} phase and use workflow_agent with kind accept to independently review it, including all applicable upstream verification scenarios.`;
+        return `Before planning, resuming or reusing ${run.stage}, apply the Demo sign-off gate in protocols/task-phase-execution.md. For interactive flows, reuse valid user confirmation or ask via workflow_ask after the user tries the implementation. Phase selection and acceptance do not imply UX sign-off. Pause for requested changes and revalidation. Record the confirmed flows and evidence in the phase plan. Skip sign-off for non-interactive flows. Then execute ${run.stage} and use workflow_agent with kind accept to independently review it, including all applicable upstream verification scenarios.`;
       }
-      return `Run the applicable tests for ${run.stage} and use workflow_agent with kind accept for independent acceptance. Include the real command, exit status, raw evidence and source/test version evidence. If the phase was already completed, independently re-review its current evidence and append the new report to the accept task evidence.`;
+      return `Run the applicable tests for ${run.stage} and use workflow_agent with kind accept for independent acceptance. Hand off the PRD UX requirements and evidence for user-visible changes. Include the real command, exit status, raw evidence and source/test version evidence. If the phase was already completed, independently re-review its current evidence and append the new report to the accept task evidence.`;
   }
 }
 
@@ -151,7 +152,7 @@ function stageConfigFilter(stage: Stage, targetPhase?: Phase): ProjectConfigFilt
 function stagePrompt(run: Run, catalog: PhaseCatalog, projectConfig?: ProjectConfig) {
   const skill = stageSkill(run.stage, catalog)!;
   const targetPhase = targetPhaseOf(run, catalog);
-  const args = skill === "t-super-run" ? `${run.id} --phase ${targetPhase}`
+  const args = targetPhase ? `${run.id} --phase ${targetPhase}`
     : run.stage === "review" ? "--fix" : run.stage === "simplify" || run.stage === "push" ? "" : run.id;
   const readme = toPosix(join(run.source, "README.md"));
   const answers = run.answers ?? (run.lastAnswer ? [run.lastAnswer] : []);
@@ -206,22 +207,22 @@ function formatWorkflowPlan(
     }
     const implList = catalog.implementation.length ? catalog.implementation.join(", ") : catalog.supported.join(", ");
     steps.push(
-      `Implementation phases (confirmed by \`design\` from: ${implList}): each runs \`t-super-run\` + independent acceptance → ${qualityCycle(false)}`,
+      `Implementation phases (confirmed by \`design\` from: ${implList}): each runs \`t-run\` + independent acceptance → ${qualityCycle(false)}`,
     );
     if (catalog.demo.length) {
       steps.push(
-        `Demo phases (if applicable, from: ${catalog.demo.join(", ")}): each runs \`t-super-run\` + independent acceptance → ${qualityCycle(true)} (skips \`review\`)`,
+        `Demo phases (UX sign-off for interactive flows, from: ${catalog.demo.join(", ")}): each runs \`t-run\` + independent acceptance → ${qualityCycle(true)} (skips \`review\`)`,
       );
     }
   };
   const pushPhaseCycle = (phase: Phase) => {
     if (isDemoPhase(catalog, phase)) {
       steps.push(
-        `\`${phase}\` (\`t-super-run --phase ${phase}\` + independent acceptance)${modelTag(phase)} → ${qualityCycle(true)} (demo phase, skips \`review\`)`,
+        `\`${phase}\` (\`t-run ${run.id} --phase ${phase}\` + independent acceptance)${modelTag(phase)} → ${qualityCycle(true)} (interactive demos require UX sign-off, skips \`review\`)`,
       );
     } else {
       steps.push(
-        `\`${phase}\` (\`t-super-run --phase ${phase}\` + independent acceptance)${modelTag(phase)} → ${qualityCycle(false)}`,
+        `\`${phase}\` (\`t-run ${run.id} --phase ${phase}\` + independent acceptance)${modelTag(phase)} → ${qualityCycle(false)}`,
       );
     }
   };
@@ -371,6 +372,9 @@ export function registerWorkflow(pi: ExtensionAPI) {
         active.invalidateGate = session ? () => { passed = false; } : undefined;
       };
       await runStageSession(pi, ctx, (child) => {
+        if (stage === "design" || stage === "prd") {
+          registerSubagentTool(child, { source: run.source, kind: stage === "design" ? "scout" : "role" });
+        }
         registerAskTool(child, ctx, {
           stage, progress, signal,
           onWaiting: (pending) => {

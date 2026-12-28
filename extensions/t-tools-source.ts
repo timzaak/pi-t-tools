@@ -84,7 +84,7 @@ export function skillPrompt(
   return [
     `Run the t-tools skill ${name} in the current project.`,
     `Read the full skill at ${JSON.stringify(skillPath)} and execute it as the active skill.`,
-    `Resolve \${CLAUDE_PLUGIN_ROOT} and the skill's shared resources from ${JSON.stringify(toPosix(root))}.`,
+    `Resolve \${T_TOOLS_ROOT} and \${CLAUDE_PLUGIN_ROOT} to the skill source at ${JSON.stringify(toPosix(root))}.`,
     ...(projectConfig ? [formatProjectConfigPrompt(projectConfig, filter)] : []),
     `Use this argument string: ${JSON.stringify(args)}.`,
     "For MCP tools named by the skill, use Pi Codemode. Discover the Pi namespace with describeNamespace() or searchTools(), then use the discovered tool's name and schema. Pi may normalize hyphens to underscores.",

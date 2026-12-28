@@ -11,6 +11,8 @@ import { summarizeToolCall } from "../extensions/workflow-progress.ts";
 import { addStageUsage, formatTokens, formatUsageSummary, messageUsage, toStageUsage } from "../extensions/workflow-usage.ts";
 import { codeWrite, defaultProjectConfig, fixture, git, isUI, notice, qualityRoleOf, qualitySubmit, recordUsed, stageTurn, textOf, toolCall } from "./fixture.mjs";
 
+const noUI = { name: "ux_acceptance", result: "not_applicable", evidence: [], reason: "No user-visible change" };
+const uxPassed = { name: "ux_acceptance", result: "passed", evidence: [".ai/ux-walkthrough.md"] };
 const checkpoint = 'return await tools.workflow_checkpoint({outcome:"completed"});';
 
 // Settled gate turns only echo the gate outcome; active turns return the parsed stage prompt.
@@ -74,13 +76,15 @@ test("real Pi isolates stages, resumes questions and interrupted push, and runs 
       recordUsed(roleModels, "accept", request.model);
       if (!results.length) return toolCall(request, "read", { path: ".ai/check.log" });
       assert.match(results.at(-1), /raw verification evidence/);
+      assert.match(prompt, /ux_acceptance/);
       const rejected = ++reviewCount === 1;
       return toolCall(request, "workflow_submit", {
         report: rejected ? "# Rejected fixture report" : "# Accepted fixture report",
         task_completion: {
           summary: "Reviewed the raw log", status: rejected ? "failed" : "success",
           acceptance_result: rejected ? "REJECTED" : "ACCEPTED",
-          gates: [{ name: "Tests", result: rejected ? "failed" : "passed", evidence: [".ai/check.log"],
+          gates: [{ name: "Tests", result: "passed", evidence: [".ai/check.log"] },
+            { ...uxPassed, result: rejected ? "unverified" : "passed",
             ...(rejected ? { reason: "Fix the first implementation" } : {}) }],
           findings: [], pending_verification: [],
         },
@@ -120,6 +124,7 @@ test("real Pi isolates stages, resumes questions and interrupted push, and runs 
         break;
       case "design":
         if (!results.length) {
+          assert.match(prompt, /Defer Demo files/);
           designRuns += 1;
           script = designRuns === 1 ? checkpoint :
             'return await tools.workflow_agent({kind:"design",module:"module",handoff:"Draft the module."});';
@@ -133,6 +138,15 @@ test("real Pi isolates stages, resumes questions and interrupted push, and runs 
       case "implementation":
       case "web-demo": {
         if (!results.length) {
+          assert.match(prompt, /Run the t-tools skill t-run in the current project/);
+          assert.ok(prompt.includes(`Use this argument string: "smoke --phase ${stage}"`));
+          if (stage === "web-demo") {
+            assert.match(prompt, /Demo sign-off gate/);
+            if (!prompt.includes("Confirmed after trial")) {
+              script = 'return await tools.workflow_ask({question:"Is the UX final?",options:["Confirmed after trial","Needs changes"]});';
+              break;
+            }
+          }
           if (stage === "implementation") implementationRuns += 1;
           script = (stage === "implementation" ? codeWrite("app.txt", "initial implementation")
             : stage === "web-demo" ? codeWrite("demo.spec.ts", "demo test") : "") +
@@ -247,6 +261,17 @@ test("real Pi isolates stages, resumes questions and interrupted push, and runs 
   await client.close();
   client = project.open();
   client.send({ type: "prompt", message: "/workflow smoke" });
+  dialog = await client.next(isUI("select"));
+  assert.equal(dialog.title, "Is the UX final?");
+  client.send({ type: "extension_ui_response", id: dialog.id, cancelled: true });
+  await client.next(notice("Unanswered"));
+  await assert.rejects(readFile(join(project.project, "demo.spec.ts")), { code: "ENOENT" });
+  await client.close();
+  client = project.open();
+  client.send({ type: "prompt", message: "/workflow smoke" });
+  dialog = await client.next(isUI("select"));
+  assert.equal(dialog.title, "Is the UX final?");
+  client.send({ type: "extension_ui_response", id: dialog.id, value: dialog.options[0] });
   const finished = await client.next(notice("passed local acceptance"));
   assert.ok(finished.message.includes(` and pushed ${git(project.project, "rev-parse", "HEAD")}.`), finished.message);
   // Every fixture response reports 150 tokens, so the completion notice totals every child-session request.
@@ -266,7 +291,7 @@ test("real Pi isolates stages, resumes questions and interrupted push, and runs 
   assert.deepEqual(stages, [
     "decision", "decision", "prd", "design", "design",
     "implementation", "implementation", "simplify", "review", "review", "push", "push",
-    "web-demo", "simplify", "push",
+    "web-demo", "web-demo", "simplify", "push",
   ]);
   assert.equal(reviewCount, 3);
   assert.equal(moduleRuns, 1);
@@ -373,16 +398,26 @@ test("real Pi adopts a task at the prd stage when only decision and PRD exist", 
   const id = "smoke";
   const { "project/.ai/design/smoke.md": omitted, ...preadoption } = adoptedArtifacts;
   const project = await fixture(t, (request) => {
+    const role = /^# Agent Role: (prd-ux-reviewer|scout)/m.exec(request.messages.map(textOf).join("\n"))?.[1];
+    if (role) {
+      assert.deepEqual(request.tools.map((tool) => tool.function.name).sort(), ["find", "grep", "ls", "read"]);
+      return { content: `read-only:${role}` };
+    }
     const turn = activeStage(request, id);
     if (!turn) return { content: "Stage turn finished." };
     if (!turn.results.length) {
       stages.push(turn.stage);
       goals.push(recordedGoal(turn.prompt));
+      const code = turn.stage === "prd"
+        ? 'return await tools.t_subagent({tasks:[{role:"prd-ux-reviewer",task:"Check UX requirements"}]});'
+        : 'return await tools.scout({tasks:[{task:"Find implementation evidence"}]});';
+      return toolCall(request, "codemode", { code });
     }
+    assert.ok(turn.results.at(-1).includes(turn.stage === "prd" ? "read-only:prd-ux-reviewer" : "read-only:scout"), turn.results.at(-1));
     if (turn.stage === "prd") return toolCall(request, "codemode", { code: checkpoint });
     assert.equal(turn.stage, "design");
     return toolCall(request, "codemode", { code: 'return await tools.workflow_checkpoint({outcome:"blocked", reason:"fixture pause at design"});' });
-  }, preadoption);
+  }, { ...preadoption, "t-tools source/agents/prd-ux-reviewer.md": "# UX reviewer" });
 
   const client = project.open();
   client.send({ type: "prompt", message: "/workflow smoke" });
@@ -470,7 +505,7 @@ test("real Pi supports dynamic multi-implementation phases and flutter-demo (sim
         report: `# Accepted by ${acceptRole}`,
         task_completion: {
           summary: `Accepted by ${acceptRole}`, status: "success", acceptance_result: "ACCEPTED",
-          gates: [{ name: "Checks", result: "passed", evidence: [".ai/check.log"] }],
+          gates: [reviewedPhase === "backend" ? noUI : uxPassed, { name: "Checks", result: "passed", evidence: [".ai/check.log"] }],
           findings: [], pending_verification: pending,
         },
       });
@@ -691,7 +726,7 @@ test("real Pi runs a pi-only delivery with project config overrides and rejects 
         report: `# Accepted by ${acceptRole}`,
         task_completion: {
           summary: `Accepted by ${acceptRole}`, status: "success", acceptance_result: "ACCEPTED",
-          gates: [{ name: "Pi Checks", result: "passed", evidence: [".ai/check.log"] }],
+          gates: [...(acceptRoles.length === 1 ? [] : [noUI]), { name: "Pi Checks", result: "passed", evidence: [".ai/check.log"] }],
           findings: [], pending_verification: [],
         },
       });
@@ -701,7 +736,7 @@ test("real Pi runs a pi-only delivery with project config overrides and rejects 
     if (!results.length) stages.push(stage);
     if (stage === "pi" && prompt.includes("docs/local-pi.md")) stageSawOverride = true;
     const last = results.at(-1) ?? "";
-    if (last.includes("Gate passed") || last.includes("Script failed") || last.includes("Workflow paused")) return { content: "Done." };
+    if (last.includes("Gate passed") || (stage !== "pi" && last.includes("Script failed")) || last.includes("Workflow paused")) return { content: "Done." };
 
     let script;
     switch (stage) {
@@ -726,6 +761,9 @@ test("real Pi runs a pi-only delivery with project config overrides and rejects 
           script = codeWrite("extensions/feature.ts", "export default function () {}\n") +
             codeWrite(".ai/check.log", "pi checks passed") +
             'return await tools.workflow_agent({kind:"accept",handoff:"Accept pi."});';
+        } else if (results.length === 1) {
+          assert.match(last, /separate ux_acceptance gate/);
+          script = 'return await tools.workflow_agent({kind:"accept",handoff:"Include the UX scope."});';
         } else {
           const report = last.match(/\.ai\/quality\/[\w.-]+\.md/)?.[0];
           assert.ok(report, last);
@@ -785,7 +823,7 @@ test("real Pi runs a pi-only delivery with project config overrides and rejects 
   client.send({ type: "prompt", message: `/workflow ${id} Deliver a pi extension` });
   await client.next(notice("passed local acceptance"));
   assert.deepEqual(designRoles, ["pi-design"]);
-  assert.deepEqual(acceptRoles, ["project-accept"]);
+  assert.deepEqual(acceptRoles, ["project-accept", "project-accept"]);
   assert.deepEqual(stages, ["decision", "prd", "design", "pi", "simplify", "review", "push"]);
   assert.equal(stageSawOverride, true);
   assert.equal(workerSawOverride, true);
@@ -1074,7 +1112,7 @@ test("real Pi passes simplify report to review and pushes directly after quality
         report: "# Accepted fixture report",
         task_completion: {
           summary: "Checked evidence.", status: "success", acceptance_result: "ACCEPTED",
-          gates: [{ name: "checks", result: "passed", evidence: [".ai/check.log"] }],
+          gates: [noUI, { name: "checks", result: "passed", evidence: [".ai/check.log"] }],
           findings: [], pending_verification: [],
         },
       });

@@ -123,16 +123,16 @@ export async function checkDeliveryPhase(
 ): Promise<{ activePhases: Phase[]; next?: Phase }> {
   const documents = await designDocuments(pi, run, signal);
   const statePath = join(run.cwd, ".ai", "super-run", run.id, ".state.json");
-  const state = parseJson(await readFile(statePath, "utf8"), `The t-super-run state file ${statePath}`);
+  const state = parseJson(await readFile(statePath, "utf8"), `The t-run state file ${statePath}`);
   if (state?.feature !== run.id || state.current_phase !== null) {
-    throw new Error("The t-super-run state does not describe a settled phase.");
+    throw new Error("The t-run state does not describe a settled phase.");
   }
   const activePhases = validateActivePhases(state.active_phases, catalog);
   if (!activePhases.includes(phase)) {
-    throw new Error(`The t-super-run state does not include phase ${phase}.`);
+    throw new Error(`The t-run state does not include phase ${phase}.`);
   }
   if (run.phases?.length && JSON.stringify(activePhases) !== JSON.stringify(run.phases)) {
-    throw new Error(`The t-super-run active_phases (${activePhases.join(", ")}) differ from the design phases (${run.phases.join(", ")}).`);
+    throw new Error(`The t-run active_phases (${activePhases.join(", ")}) differ from the design phases (${run.phases.join(", ")}).`);
   }
   const current = state.sources?.design?.documents;
   const normalize = (paths: string[]) => JSON.stringify(paths.map((path) => resolve(run.cwd, path)).sort());

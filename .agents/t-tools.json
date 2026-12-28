@@ -69,7 +69,7 @@
       },
       {
         "path": "source:protocols/super-run-state-contract.md",
-        "when": "运行或恢复 t-super-run 前"
+        "when": "运行或恢复 t-run 前"
       },
       {
         "path": "source:protocols/agent-task-output-contract.md",

@@ -313,7 +313,7 @@ export async function loadProjectConfig(cwd: string, sourceRoot: string): Promis
  */
 export function formatProjectConfigPrompt(config: ProjectConfig, filter?: ProjectConfigFilter): string {
   const lines = [
-    `Project routing config is active at ".agents/t-tools.json" (domains: ${config.domains.join(", ")}; supported_phases: ${config.supportedPhases.join(", ")}). Follow its guide/protocol mapping instead of assuming unrelated stacks; resolve source: under \${CLAUDE_PLUGIN_ROOT} and local: under the project root.`,
+    `Project routing config is active at ".agents/t-tools.json" (domains: ${config.domains.join(", ")}; supported_phases: ${config.supportedPhases.join(", ")}). Follow its guide/protocol mapping instead of assuming unrelated stacks; resolve source: under \${T_TOOLS_ROOT} and local: under the project root.`,
   ];
 
   const overrideEntries = Object.entries(config.guideOverrides);

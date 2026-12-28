@@ -187,7 +187,7 @@ export async function fixture(t, model, extraFiles = {}, options = {}) {
     }),
     ...extraFiles,
   };
-  for (const skill of ["t-decision", "t-tech-research", "t-prd", "t-design", "t-super-run", "t-simplify", "t-review", "t-push"]) {
+  for (const skill of ["t-decision", "t-tech-research", "t-prd", "t-design", "t-run", "t-simplify", "t-review", "t-push"]) {
     files[`t-tools source/skills/${skill}/SKILL.md`] = `# Fixture for ${skill}`;
   }
   for (const [path, content] of Object.entries(files)) {

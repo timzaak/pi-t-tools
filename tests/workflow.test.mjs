@@ -141,7 +141,7 @@ test("real Pi isolates stages, resumes questions and interrupted push, and runs 
           assert.match(prompt, /Run the t-tools skill t-run in the current project/);
           assert.ok(prompt.includes(`Use this argument string: "smoke --phase ${stage}"`));
           if (stage === "web-demo") {
-            assert.match(prompt, /Demo sign-off gate/);
+            assert.match(prompt, /AI UX gate/);
             if (!prompt.includes("Confirmed after trial")) {
               script = 'return await tools.workflow_ask({question:"Is the UX final?",options:["Confirmed after trial","Needs changes"]});';
               break;
@@ -632,7 +632,7 @@ test("real Pi supports dynamic multi-implementation phases and flutter-demo (sim
 
   const client = project.open("flutter-workflow");
   client.send({ type: "prompt", message: `/workflow ${id} Build login flow with Flutter and Patrol demo` });
-  await client.next(notice("Implementation phases must precede Demo phases"));
+  await client.next(notice("Implementation phases must precede UX walkthrough and Demo phases"));
   client.send({ type: "prompt", message: `/workflow ${id}` });
   await client.next(notice("passed local acceptance"));
 
@@ -862,21 +862,27 @@ test("loadPhaseCatalog builds phase catalog from .agents/t-tools.json supported_
   t.after(() => rm(dir, { recursive: true, force: true }));
   await mkdir(join(dir, "agents"), { recursive: true });
   await writeFile(join(dir, "agents", "project-accept.md"), "# project-accept");
+  await writeFile(join(dir, "agents", "ux-accept.md"), "# ux-accept");
   await writeFile(join(dir, "agents", "web-demo-accept.md"), "# web-demo-accept");
 
   await assert.rejects(loadPhaseCatalog(dir, undefined), /Missing supported_phases in \.agents\/t-tools\.json/);
   await assert.rejects(loadPhaseCatalog(dir, { supportedPhases: [] }), /Missing supported_phases in \.agents\/t-tools\.json/);
 
-  const general = await loadPhaseCatalog(dir, { supportedPhases: ["implementation", "pi", "web-demo"] });
-  assert.deepEqual(general.supported, ["implementation", "pi", "web-demo"]);
+  const general = await loadPhaseCatalog(dir, { supportedPhases: ["implementation", "pi", "ux-walkthrough", "web-demo"] });
+  assert.deepEqual(general.supported, ["implementation", "pi", "ux-walkthrough", "web-demo"]);
   assert.deepEqual(general.implementation, ["implementation", "pi"]);
+  assert.deepEqual(general.ux, ["ux-walkthrough"]);
   assert.deepEqual(general.demo, ["web-demo"]);
   assert.deepEqual(general.acceptRoles, {
     implementation: "project-accept",
     pi: "project-accept",
+    "ux-walkthrough": "ux-accept",
     "web-demo": "web-demo-accept",
   });
-  assert.deepEqual(general.changeScope, { implementation: false, pi: false, web_demo: false });
+  assert.deepEqual(general.changeScope, { implementation: false, pi: false, ux_walkthrough: false, web_demo: false });
+  assert.deepEqual(validateActivePhases(["implementation", "ux-walkthrough", "web-demo"], general), ["implementation", "ux-walkthrough", "web-demo"]);
+  assert.throws(() => validateActivePhases(["web-demo", "ux-walkthrough"], general), /must precede Demo/);
+  assert.throws(() => validateActivePhases(["ux-walkthrough", "implementation"], general), /must precede UX walkthrough/);
 
   const multi = await loadPhaseCatalog(dir, {
     supportedPhases: ["backend", "flutter", "web-demo", "extension-demo", "flutter-demo"],
@@ -893,7 +899,7 @@ test("loadPhaseCatalog builds phase catalog from .agents/t-tools.json supported_
   });
 
   assert.deepEqual(validateActivePhases(["backend", "flutter", "flutter-demo"], multi), ["backend", "flutter", "flutter-demo"]);
-  assert.throws(() => validateActivePhases(["flutter-demo", "flutter"], multi), /precede Demo/);
+  assert.throws(() => validateActivePhases(["flutter-demo", "flutter"], multi), /must precede UX walkthrough and Demo/);
   assert.throws(() => validateActivePhases(["unknown"], multi), /Unsupported delivery phases/);
   assert.throws(() => validateActivePhases(["flutter", "flutter"], multi), /without duplicates/);
 

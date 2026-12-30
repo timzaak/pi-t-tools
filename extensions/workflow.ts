@@ -10,7 +10,7 @@ import { anyRunActive, registerRunGuards, registerRunProbe } from "./workflow-bu
 import { formatSelection, readModelConfig, selectModel, validateModelConfig, type ModelConfig, type Selection } from "./workflow-models.ts";
 import { checkQualityGate, pushVerifiedChanges, worktreeFingerprint } from "./workflow-delivery.ts";
 import {
-  checkDeliveryPhase, designDocuments, inferAdoption, isDemoPhase, loadPhaseCatalog, nextStage, validateActivePhases,
+  checkDeliveryPhase, designDocuments, inferAdoption, isDemoPhase, isUxPhase, loadPhaseCatalog, nextStage, validateActivePhases,
   type Phase, type PhaseCatalog,
 } from "./workflow-gates.ts";
 import { capText, formatWorkflowHeader, WorkflowProgress, workflowStatusKey } from "./workflow-progress.ts";
@@ -119,8 +119,11 @@ function stageGuide(run: Run, catalog: PhaseCatalog, targetPhase?: Phase): strin
     case "push":
       return qualityStageGuide(run.stage);
     default:
+      if (isUxPhase(catalog, run.stage)) {
+        return `Run the AI browser UX walkthrough for ${run.stage} per protocols/task-phase-execution.md, PRD UX requirements, User Stories and guides/product/ux.md (no business code or E2E edits). Collect desktop/375px screenshots, step logs, 7-state matrix, error recovery and console/network checks. Use workflow_agent with kind accept to independently verify UX acceptance.`;
+      }
       if (isDemoPhase(catalog, run.stage)) {
-        return `Before planning, resuming or reusing ${run.stage}, apply the Demo sign-off gate in protocols/task-phase-execution.md. For interactive flows, reuse valid user confirmation or ask via workflow_ask after the user tries the implementation. Phase selection and acceptance do not imply UX sign-off. Pause for requested changes and revalidation. Record the confirmed flows and evidence in the phase plan. Skip sign-off for non-interactive flows. Then execute ${run.stage} and use workflow_agent with kind accept to independently review it, including all applicable upstream verification scenarios.`;
+        return `Before planning, resuming or reusing ${run.stage}, apply the AI UX gate in protocols/task-phase-execution.md. Verify ux-walkthrough acceptance evidence for interactive flows instead of asking the user for manual sign-off. Skip for non-interactive flows. Then execute ${run.stage} and use workflow_agent with kind accept to independently review it, including all applicable upstream verification scenarios.`;
       }
       return `Run the applicable tests for ${run.stage} and use workflow_agent with kind accept for independent acceptance. Hand off the PRD UX requirements and evidence for user-visible changes. Include the real command, exit status, raw evidence and source/test version evidence. If the phase was already completed, independently re-review its current evidence and append the new report to the accept task evidence.`;
   }
@@ -209,16 +212,25 @@ function formatWorkflowPlan(
     steps.push(
       `Implementation phases (confirmed by \`design\` from: ${implList}): each runs \`t-run\` + independent acceptance → ${qualityCycle(false)}`,
     );
+    if (catalog.ux.length) {
+      steps.push(
+        `UX walkthrough phases (from: ${catalog.ux.join(", ")}): each runs \`t-run\` + independent \`ux-accept\` (skips \`simplify\`/\`review\`/\`push\`)`,
+      );
+    }
     if (catalog.demo.length) {
       steps.push(
-        `Demo phases (UX sign-off for interactive flows, from: ${catalog.demo.join(", ")}): each runs \`t-run\` + independent acceptance → ${qualityCycle(true)} (skips \`review\`)`,
+        `Demo phases (requires \`ux-walkthrough\` acceptance for interactive flows, from: ${catalog.demo.join(", ")}): each runs \`t-run\` + independent acceptance → ${qualityCycle(true)} (skips \`review\`)`,
       );
     }
   };
   const pushPhaseCycle = (phase: Phase) => {
-    if (isDemoPhase(catalog, phase)) {
+    if (isUxPhase(catalog, phase)) {
       steps.push(
-        `\`${phase}\` (\`t-run ${run.id} --phase ${phase}\` + independent acceptance)${modelTag(phase)} → ${qualityCycle(true)} (interactive demos require UX sign-off, skips \`review\`)`,
+        `\`${phase}\` (\`t-run ${run.id} --phase ${phase}\` + independent \`ux-accept\`)${modelTag(phase)} (skips \`simplify\`/\`review\`/\`push\`)`,
+      );
+    } else if (isDemoPhase(catalog, phase)) {
+      steps.push(
+        `\`${phase}\` (\`t-run ${run.id} --phase ${phase}\` + independent acceptance)${modelTag(phase)} → ${qualityCycle(true)} (requires \`ux-walkthrough\` for interactive flows, skips \`review\`)`,
       );
     } else {
       steps.push(
@@ -527,8 +539,12 @@ export function registerWorkflow(pi: ExtensionAPI) {
       const activePhases = result.activePhases ?? resolveActivePhases(run, catalog);
 
       if (isDeliveryStage(stage, catalog)) {
-        next = "simplify";
-        updates.deliveryPhase = stage;
+        if (isUxPhase(catalog, stage)) {
+          next = result.next;
+        } else {
+          next = "simplify";
+          updates.deliveryPhase = stage;
+        }
       } else if (stage === "simplify") {
         updates.simplifyReport = reviewReport.report;
         next = !isDeliveryDemo(run, catalog, activePhases) ? "review" : "push";

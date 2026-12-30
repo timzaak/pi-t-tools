@@ -13,6 +13,7 @@ export type Stage = "decision" | "research" | "prd" | "design" | Phase;
 export type PhaseCatalog = {
   supported: Phase[];
   implementation: Phase[];
+  ux: Phase[];
   demo: Phase[];
   acceptRoles: Record<Phase, string>;
   changeScope: Record<string, false>;
@@ -51,16 +52,19 @@ export async function loadPhaseCatalog(
     );
   }
 
+  const ux: Phase[] = supported.filter((phase) => phase === "ux-walkthrough");
+  const uxSet = new Set<Phase>(ux);
   const demo = supported.filter((phase) => phase === "web-demo" || phase.endsWith("-demo"));
   const demoSet = new Set(demo);
-  const implementation = supported.filter((phase) => !demoSet.has(phase));
+  const implementation = supported.filter((phase) => !demoSet.has(phase) && !uxSet.has(phase));
 
-  // Category role mapping per protocols/task-phase-execution.md: web-demo uses web-demo-accept;
-  // implementation phases and other custom *-demo phases default to project-accept.
+  // Category role mapping per protocols/task-phase-execution.md: ux-walkthrough uses ux-accept;
+  // web-demo uses web-demo-accept; implementation phases and other custom *-demo phases default to project-accept.
   const acceptRoles: Record<Phase, string> = {};
   const checkedRoles = new Set<string>();
   for (const phase of supported) {
-    const acceptRole = phase === "web-demo" ? "web-demo-accept" : "project-accept";
+    const acceptRole = phase === "ux-walkthrough" ? "ux-accept"
+      : phase === "web-demo" ? "web-demo-accept" : "project-accept";
     acceptRoles[phase] = acceptRole;
     if (!checkedRoles.has(acceptRole)) {
       if (!await isFile(join(source, "agents", `${acceptRole}.md`))) {
@@ -73,7 +77,11 @@ export async function loadPhaseCatalog(
   const changeScope: Record<string, false> = {};
   for (const phase of supported) changeScope[phase.replace(/-/g, "_")] = false;
 
-  return { supported: [...supported], implementation, demo, acceptRoles, changeScope };
+  return { supported: [...supported], implementation, ux, demo, acceptRoles, changeScope };
+}
+
+export function isUxPhase(catalog: PhaseCatalog, phase: Phase): boolean {
+  return catalog.ux.includes(phase);
 }
 
 export function isDemoPhase(catalog: PhaseCatalog, phase: Phase): boolean {
@@ -88,10 +96,16 @@ export function validateActivePhases(phases: unknown, catalog: PhaseCatalog): Ph
   if (unsupported.length) {
     throw new Error(`Unsupported delivery phases: ${unsupported.join(", ")}. Supported: ${catalog.supported.join(", ")}.`);
   }
+  let seenUx = false;
   let seenDemo = false;
   for (const phase of phases) {
     if (isDemoPhase(catalog, phase)) seenDemo = true;
-    else if (seenDemo) throw new Error("Implementation phases must precede Demo phases.");
+    else if (isUxPhase(catalog, phase)) {
+      if (seenDemo) throw new Error("UX walkthrough phase must precede Demo phases.");
+      seenUx = true;
+    } else if (seenUx || seenDemo) {
+      throw new Error("Implementation phases must precede UX walkthrough and Demo phases.");
+    }
   }
   return phases;
 }
